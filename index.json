@@ -1,0 +1,30 @@
+{
+  "format": 1,
+  "name": "KuroSwitch",
+  "description": "Official Valenced plugin repository for KuroSwitch.",
+  "plugins": {
+    "kuroana.kuroswitch": {
+      "name": "KuroSwitch",
+      "description": "Standalone multi-account manager for Valenced with YouBar quick-flip, 2FA login, token health checks, and encrypted backups.",
+      "author": "Kuroanajin (https://github.com/Kuroanajin/kuroswitch \"GitHub\")",
+      "channels": {
+        "latest": "1.0.0"
+      },
+      "versions": {
+        "1.0.0": {
+          "url": "https://kuroanajin.github.io/kuroswitch/pool/kuroana.kuroswitch@1.0.0.zip",
+          "sha256": "376a2495296cddcb3037af0308b617c94a5770f99f7a2013651ed10a38dcbdd6",
+          "size": 17360,
+          "dependencies": {
+            "valenced.api": {
+              "version": ">=1 <2"
+            },
+            "discord": {
+              "version": "*"
+            }
+          }
+        }
+      }
+    }
+  }
+}
