@@ -1,0 +1,11 @@
+# Build outputs
+build/
+plugins/*/build/
+
+# Dependencies
+node_modules/
+
+# OS / Editor
+.DS_Store
+.idea/
+*.iml

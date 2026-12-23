@@ -1,0 +1,44 @@
+# Pull request validation
+
+name: Validate
+
+on:
+  pull_request:
+    paths:
+      - 'plugins/**'
+      - 'scripts/**'
+      - 'tests/**'
+      - '.github/**'
+      - 'repo.config.json'
+      - 'package.json'
+      - 'bun.lock'
+      - 'tsconfig.base.json'
+      - 'biome.json'
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Lint workflow scripts
+        run: shellcheck .github/scripts/*.sh
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Type-check, lint, test, and package
+        run: |
+          bun run lint:types
+          bun run lint
+          bun test
+          bun run package
+
+      - name: Verify generated repository index
+        run: |
+          bun run generate-index \
+            --dist build/dist \
+            --base-url https://valenced.local \
+            --out /tmp/index.json
+          cat /tmp/index.json

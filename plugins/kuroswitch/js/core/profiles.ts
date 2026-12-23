@@ -1,0 +1,654 @@
+import { decryptVaultAsync, encryptVaultAsync } from './cipher'
+import {
+	getActiveToken,
+	getActiveUser,
+	resetLocalSession,
+	signInWithPassword,
+	switchToToken,
+	triggerCleanReload,
+	verifyMfaChallenge,
+	verifyToken,
+} from './gateway'
+import { clearDiskMirror, writeDiskMirror } from './mirror'
+import {
+	applyImportedRecords,
+	detectBackupFormat,
+	formatProfileName,
+	mergeProfileRecord,
+	removeProfileFromConfig,
+	reorderProfileIds,
+} from './profileState'
+import { DefaultConfig } from './schema'
+import type { JsonStorage } from '@valenced/json-storage'
+import type { RawImportedRecord } from './profileState'
+import type {
+	BackupPayload,
+	BulkCheckProgress,
+	BulkCheckSummary,
+	EncryptedVaultEnvelope,
+	ImportSummary,
+	KuroSwitchConfig,
+	MfaChannel,
+	PlainVaultEnvelope,
+	Profile,
+	ProfileMutationResult,
+	SignInOutcome,
+} from './schema'
+
+export { detectBackupFormat, formatProfileName }
+
+type ConfigToggleKey = Exclude<
+	keyof KuroSwitchConfig,
+	'profiles' | 'order' | 'lastActiveId'
+>
+
+export function readConfig(
+	storage: JsonStorage<KuroSwitchConfig>,
+): KuroSwitchConfig {
+	return {
+		...DefaultConfig,
+		...(storage.cache as Partial<KuroSwitchConfig> | undefined),
+	}
+}
+
+async function commitConfig(
+	storage: JsonStorage<KuroSwitchConfig>,
+	pluginId: string,
+	next: KuroSwitchConfig,
+	syncMirror = true,
+): Promise<void> {
+	await storage.set(next, true)
+	if (syncMirror) {
+		await writeDiskMirror(pluginId, storage)
+	}
+}
+
+export async function setConfigFlag<K extends ConfigToggleKey>(
+	storage: JsonStorage<KuroSwitchConfig>,
+	pluginId: string,
+	key: K,
+	value: KuroSwitchConfig[K],
+): Promise<void> {
+	const current = readConfig(storage)
+	const next: KuroSwitchConfig = {
+		...current,
+		[key]: value,
+		...(key === 'rememberLastProfile' && !value ? { lastActiveId: null } : {}),
+	}
+	await storage.set(next, true)
+
+	if (key === 'diskMirror') {
+		if (value) {
+			await writeDiskMirror(pluginId, storage)
+		} else {
+			await clearDiskMirror(pluginId)
+		}
+	}
+}
+
+export function listProfiles(
+	storage: JsonStorage<KuroSwitchConfig>,
+): Profile[] {
+	const config = readConfig(storage)
+	const saved = config.profiles ?? {}
+	const activeUser = getActiveUser()
+
+	const seen = new Set<string>()
+	const out: Profile[] = []
+
+	const append = (profile: Profile) => {
+		if (!profile?.id || !profile.token || seen.has(profile.id)) return
+		seen.add(profile.id)
+
+		if (activeUser && activeUser.id === profile.id) {
+			out.push({
+				...profile,
+				username: activeUser.username || profile.username,
+				displayName:
+					activeUser.globalName || profile.displayName || profile.username,
+				avatar: activeUser.avatar ?? profile.avatar,
+			})
+		} else {
+			out.push(profile)
+		}
+	}
+
+	for (const id of config.order ?? []) {
+		const profile = saved[id]
+		if (profile) append(profile)
+	}
+	for (const profile of Object.values(saved)) {
+		append(profile)
+	}
+
+	return out
+}
+
+export async function captureActiveProfile(
+	storage: JsonStorage<KuroSwitchConfig>,
+	pluginId: string,
+): Promise<ProfileMutationResult> {
+	const user = getActiveUser()
+	const token = getActiveToken()
+	if (!user || !token) {
+		return {
+			success: false,
+			message: 'Could not read the active Discord session or token.',
+		}
+	}
+
+	const { next, profile, updated } = mergeProfileRecord(readConfig(storage), {
+		id: user.id,
+		username: user.username,
+		discriminator: user.discriminator || '0',
+		avatar: user.avatar ?? null,
+		displayName: user.globalName || user.username,
+		token,
+		health: 'valid',
+		checkedAt: Date.now(),
+	})
+
+	await commitConfig(storage, pluginId, next)
+
+	return {
+		success: true,
+		updated,
+		profile,
+		message: updated
+			? `Refreshed token for @${profile.username}.`
+			: `Captured @${profile.username}.`,
+	}
+}
+
+export async function saveProfileByToken(
+	storage: JsonStorage<KuroSwitchConfig>,
+	pluginId: string,
+	rawToken: string,
+	label?: string,
+): Promise<ProfileMutationResult> {
+	const cleaned = rawToken.trim() || getActiveToken() || ''
+	if (!cleaned) {
+		return { success: false, message: 'Provide a valid Discord token.' }
+	}
+
+	const check = await verifyToken(cleaned)
+	if (check.status !== 'valid') {
+		return { success: false, message: check.message }
+	}
+
+	const cleanLabel = label?.trim()
+	const { next, profile, updated } = mergeProfileRecord(readConfig(storage), {
+		...check.user,
+		label: cleanLabel || undefined,
+		health: 'valid',
+		checkedAt: Date.now(),
+	})
+
+	await commitConfig(storage, pluginId, next)
+
+	return {
+		success: true,
+		updated,
+		profile,
+		message: updated
+			? `Updated token for @${profile.username}.`
+			: `Added @${profile.username} to KuroSwitch.`,
+	}
+}
+
+export async function signInAndSaveProfile(
+	storage: JsonStorage<KuroSwitchConfig>,
+	pluginId: string,
+	login: string,
+	password: string,
+	label?: string,
+): Promise<SignInOutcome> {
+	const res = await signInWithPassword(login, password)
+	if (res.status === 'error') {
+		return { status: 'error', message: res.message }
+	}
+	if (res.status === 'mfa') {
+		return {
+			status: 'mfa',
+			challenge: res.challenge,
+			message: 'Two-factor verification required.',
+		}
+	}
+
+	const saved = await saveProfileByToken(storage, pluginId, res.token, label)
+	if (!saved.success || !saved.profile) {
+		return { status: 'error', message: saved.message }
+	}
+	return {
+		status: 'success',
+		profile: saved.profile,
+		updated: Boolean(saved.updated),
+		message: saved.message,
+	}
+}
+
+export async function completeMfaAndSaveProfile(
+	storage: JsonStorage<KuroSwitchConfig>,
+	pluginId: string,
+	channel: MfaChannel,
+	ticket: string,
+	code: string,
+	label?: string,
+): Promise<ProfileMutationResult> {
+	const res = await verifyMfaChallenge(channel, ticket, code)
+	if (res.status === 'error') {
+		return { success: false, message: res.message }
+	}
+	return saveProfileByToken(storage, pluginId, res.token, label)
+}
+
+export async function activateProfile(
+	storage: JsonStorage<KuroSwitchConfig>,
+	profile: Profile,
+): Promise<boolean> {
+	const config = readConfig(storage)
+	const currentId = getActiveUser()?.id
+	if (config.rememberLastProfile && currentId && currentId !== profile.id) {
+		if (config.lastActiveId !== currentId) {
+			await storage.set({ ...config, lastActiveId: currentId }, true)
+		}
+	}
+
+	const switched = await switchToToken(profile.token)
+	if (switched && config.cleanReloadOnSwitch) {
+		setTimeout(() => {
+			triggerCleanReload()
+		}, 300)
+	}
+	return switched
+}
+
+/**
+ * KuroSwitch Quick Flip: immediately switches back to the previous account
+ * (triggered by long-pressing the YouBar shortcut).
+ */
+export async function quickFlipProfile(
+	storage: JsonStorage<KuroSwitchConfig>,
+): Promise<{ switched: boolean; profile?: Profile }> {
+	const config = readConfig(storage)
+	const activeId = getActiveUser()?.id
+	const profiles = listProfiles(storage)
+
+	let target =
+		config.rememberLastProfile && config.lastActiveId
+			? profiles.find(p => p.id === config.lastActiveId && p.id !== activeId)
+			: undefined
+
+	if (!target) {
+		const others = profiles.filter(p => p.id !== activeId)
+		if (others.length === 1) {
+			target = others[0]
+		}
+	}
+
+	if (!target) {
+		return { switched: false }
+	}
+
+	const ok = await activateProfile(storage, target)
+	return { switched: ok, profile: target }
+}
+
+export async function deleteProfile(
+	storage: JsonStorage<KuroSwitchConfig>,
+	pluginId: string,
+	profileId: string,
+): Promise<void> {
+	const next = removeProfileFromConfig(readConfig(storage), profileId)
+	await commitConfig(storage, pluginId, next)
+}
+
+export async function reorderProfile(
+	storage: JsonStorage<KuroSwitchConfig>,
+	pluginId: string,
+	profileId: string,
+	direction: 'up' | 'down' | 'top',
+): Promise<boolean> {
+	const current = readConfig(storage)
+	const ids = listProfiles(storage).map(p => p.id)
+
+	const nextOrder = reorderProfileIds(ids, profileId, direction)
+	if (!nextOrder) return false
+
+	await commitConfig(storage, pluginId, {
+		...current,
+		order: nextOrder,
+	})
+	return true
+}
+
+export async function setProfileLabel(
+	storage: JsonStorage<KuroSwitchConfig>,
+	pluginId: string,
+	profileId: string,
+	rawLabel: string,
+): Promise<boolean> {
+	const current = readConfig(storage)
+	const existing = current.profiles[profileId]
+	if (!existing) return false
+
+	const label = rawLabel.trim() || undefined
+	await commitConfig(storage, pluginId, {
+		...current,
+		profiles: {
+			...current.profiles,
+			[profileId]: {
+				...existing,
+				label,
+				updatedAt: Date.now(),
+			},
+		},
+	})
+	return true
+}
+
+export async function verifySingleProfile(
+	storage: JsonStorage<KuroSwitchConfig>,
+	pluginId: string,
+	profileId: string,
+): Promise<{ status: 'valid' | 'invalid' | 'error'; message: string }> {
+	const existing = readConfig(storage).profiles[profileId]
+	if (!existing?.token) {
+		return { status: 'error', message: 'Profile not found.' }
+	}
+
+	const check = await verifyToken(existing.token)
+	const now = Date.now()
+	const fresh = readConfig(storage)
+	const latest = fresh.profiles[profileId]
+	if (!latest) {
+		return { status: 'error', message: 'Profile was removed.' }
+	}
+
+	if (check.status === 'valid') {
+		await commitConfig(storage, pluginId, {
+			...fresh,
+			profiles: {
+				...fresh.profiles,
+				[profileId]: {
+					...latest,
+					username: check.user.username,
+					discriminator: check.user.discriminator,
+					avatar: check.user.avatar,
+					displayName: check.user.displayName,
+					token: check.user.token,
+					isBot: check.user.isBot,
+					health: 'valid',
+					checkedAt: now,
+					updatedAt: now,
+				},
+			},
+		})
+		return { status: 'valid', message: `@${check.user.username} is healthy.` }
+	}
+
+	const health = check.status === 'invalid' ? 'invalid' : 'error'
+	await commitConfig(storage, pluginId, {
+		...fresh,
+		profiles: {
+			...fresh.profiles,
+			[profileId]: {
+				...latest,
+				health,
+				checkedAt: now,
+			},
+		},
+	})
+	return { status: health, message: check.message }
+}
+
+function sleep(ms: number): Promise<void> {
+	return new Promise(resolve => setTimeout(resolve, ms))
+}
+
+/**
+ * Verifies all saved profiles with gentle pacing & HTTP 429 retry,
+ * writing storage and disk mirror only once at the end.
+ */
+export async function verifyAllProfiles(
+	storage: JsonStorage<KuroSwitchConfig>,
+	pluginId: string,
+	options?: {
+		onProgress?: (progress: BulkCheckProgress) => void
+		isCancelled?: () => boolean
+	},
+): Promise<BulkCheckSummary> {
+	const targets = listProfiles(storage)
+	const summary: BulkCheckSummary = {
+		valid: 0,
+		invalid: 0,
+		error: 0,
+		cancelled: false,
+	}
+
+	const patches = new Map<string, Partial<Profile>>()
+
+	for (let i = 0; i < targets.length; i++) {
+		if (options?.isCancelled?.()) {
+			summary.cancelled = true
+			break
+		}
+
+		const target = targets[i]
+		options?.onProgress?.({
+			completed: i,
+			total: targets.length,
+			username: target.username,
+		})
+
+		let res = await verifyToken(target.token)
+		if (res.status === 'ratelimited') {
+			const waitMs = Math.min(Math.max(res.retryAfterMs, 500), 3000)
+			await sleep(waitMs)
+			if (!options?.isCancelled?.()) {
+				res = await verifyToken(target.token)
+			}
+		}
+
+		const now = Date.now()
+		if (res.status === 'valid') {
+			summary.valid++
+			patches.set(target.id, {
+				username: res.user.username,
+				discriminator: res.user.discriminator,
+				avatar: res.user.avatar,
+				displayName: res.user.displayName,
+				token: res.user.token,
+				isBot: res.user.isBot,
+				health: 'valid',
+				checkedAt: now,
+				updatedAt: now,
+			})
+		} else if (res.status === 'invalid') {
+			summary.invalid++
+			patches.set(target.id, {
+				health: 'invalid',
+				checkedAt: now,
+			})
+		} else {
+			summary.error++
+			patches.set(target.id, {
+				health: 'error',
+				checkedAt: now,
+			})
+		}
+
+		if (i + 1 < targets.length && !options?.isCancelled?.()) {
+			await sleep(120)
+		}
+	}
+
+	if (patches.size > 0) {
+		const fresh = readConfig(storage)
+		const nextProfiles: Record<string, Profile> = { ...fresh.profiles }
+		for (const [id, patch] of patches) {
+			const existing = nextProfiles[id]
+			if (existing) {
+				nextProfiles[id] = { ...existing, ...patch }
+			}
+		}
+		await commitConfig(storage, pluginId, {
+			...fresh,
+			profiles: nextProfiles,
+		})
+	}
+
+	return summary
+}
+
+export async function resetActiveSession(): Promise<boolean> {
+	return resetLocalSession()
+}
+
+export async function buildBackupJson(
+	storage: JsonStorage<KuroSwitchConfig>,
+	password?: string,
+): Promise<{ json: string; count: number; encrypted: boolean }> {
+	const exportable = listProfiles(storage).map<Profile>(p => ({
+		id: p.id,
+		username: p.username,
+		discriminator: p.discriminator,
+		avatar: p.avatar,
+		displayName: p.displayName,
+		token: p.token,
+		addedAt: p.addedAt || Date.now(),
+		updatedAt: p.updatedAt,
+		isBot: p.isBot,
+		label: p.label,
+		health: p.health,
+		checkedAt: p.checkedAt,
+	}))
+
+	const order = exportable.map(p => p.id)
+	const cleanPass = password?.trim()
+
+	if (cleanPass) {
+		const payload: BackupPayload = { profiles: exportable, order }
+		const envelope = await encryptVaultAsync(JSON.stringify(payload), cleanPass)
+		return {
+			json: JSON.stringify(envelope, null, 2),
+			count: exportable.length,
+			encrypted: true,
+		}
+	}
+
+	const plain: PlainVaultEnvelope = {
+		format: 'kuroswitch-backup',
+		version: 1,
+		encrypted: false,
+		profiles: exportable,
+		order,
+		exportedAt: Date.now(),
+	}
+
+	return {
+		json: JSON.stringify(plain, null, 2),
+		count: exportable.length,
+		encrypted: false,
+	}
+}
+
+export async function restoreBackupJson(
+	storage: JsonStorage<KuroSwitchConfig>,
+	pluginId: string,
+	rawJson: string,
+	password?: string,
+	overwriteExisting = false,
+): Promise<ImportSummary> {
+	try {
+		const parsed = JSON.parse(rawJson.trim()) as Record<string, unknown>
+		let rawList: RawImportedRecord[] = []
+		let importedOrder: string[] = []
+
+		if (parsed.format === 'kuroswitch-backup') {
+			if (parsed.encrypted === true) {
+				const pass = password?.trim()
+				if (!pass) {
+					return {
+						success: false,
+						imported: 0,
+						updated: 0,
+						skipped: 0,
+						message: 'Enter the backup password to decrypt.',
+					}
+				}
+				const decrypted = await decryptVaultAsync(
+					parsed as unknown as EncryptedVaultEnvelope,
+					pass,
+				)
+				const data = JSON.parse(decrypted) as Partial<BackupPayload>
+				if (!Array.isArray(data.profiles)) {
+					return {
+						success: false,
+						imported: 0,
+						updated: 0,
+						skipped: 0,
+						message: 'Decrypted backup has an invalid format.',
+					}
+				}
+				rawList = data.profiles
+				importedOrder = Array.isArray(data.order) ? data.order : []
+			} else if (Array.isArray(parsed.profiles)) {
+				rawList = parsed.profiles as RawImportedRecord[]
+				importedOrder = Array.isArray(parsed.order)
+					? (parsed.order as string[])
+					: []
+			} else {
+				return {
+					success: false,
+					imported: 0,
+					updated: 0,
+					skipped: 0,
+					message: 'Backup payload is missing profiles.',
+				}
+			}
+		} else {
+			const candidate = Array.isArray(parsed)
+				? parsed
+				: Array.isArray(parsed.profiles)
+					? parsed.profiles
+					: parsed.accounts
+			if (!Array.isArray(candidate)) {
+				return {
+					success: false,
+					imported: 0,
+					updated: 0,
+					skipped: 0,
+					message: 'Unrecognized JSON structure.',
+				}
+			}
+			rawList = candidate as RawImportedRecord[]
+		}
+
+		const { next, imported, updated, skipped } = applyImportedRecords(
+			readConfig(storage),
+			rawList,
+			importedOrder,
+			overwriteExisting,
+		)
+
+		await commitConfig(storage, pluginId, next)
+
+		return {
+			success: true,
+			imported,
+			updated,
+			skipped,
+			message: `Restored ${imported} new, ${updated} updated, ${skipped} skipped.`,
+		}
+	} catch (error) {
+		return {
+			success: false,
+			imported: 0,
+			updated: 0,
+			skipped: 0,
+			message:
+				error instanceof Error ? error.message : 'Failed to parse backup JSON.',
+		}
+	}
+}
