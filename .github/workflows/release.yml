@@ -21,7 +21,8 @@ env:
   # Set the PAGES_BASE_URL repository variable when serving from a custom domain.
   PAGES_BASE_URL: ${{ vars.PAGES_BASE_URL }}
   POOL_REMOTE: https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git
-  PLAN: ${{ github.workspace }}/releases.json
+  POOL_CHECKOUT: ${{ runner.temp }}/published
+  PLAN: ${{ runner.temp }}/releases.json
 
 jobs:
   release:
