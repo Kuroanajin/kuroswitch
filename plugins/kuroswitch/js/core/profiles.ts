@@ -9,10 +9,13 @@ import {
 	getActiveUser,
 	isBotTokenFormat,
 	isLocalResetPlaceholder,
+	loginWithToken,
 	resetLocalSession,
+	restoreTokenViaReload,
 	scheduleReloadAfterSwitch,
 	switchToToken,
 	verifyToken,
+	waitForSessionSignIn,
 } from './gateway'
 import {
 	clearDiskMirror,
@@ -827,11 +830,13 @@ export type StartupAutoCaptureOutcome =
 
 /**
  * Cancels a pending Sign Up / Native Login or Reset Session return offer and
- * switches immediately back into the previously active saved profile.
+ * switches back into the previously active saved profile, verifying real
+ * sign-in before reporting success (and falling back to TokenManager + reload
+ * if live sign-in stalls).
  */
 export async function restorePreviousProfile(
 	storage: JsonStorage<KuroSwitchConfig>,
-): Promise<{ restored: boolean; profile?: Profile }> {
+): Promise<{ restored: boolean; reloading?: boolean; profile?: Profile }> {
 	if (autoCaptureInFlight) return { restored: false }
 	const config = await ensureConfigLoaded(storage)
 	const previousId =
@@ -845,11 +850,31 @@ export async function restorePreviousProfile(
 
 	autoCaptureInFlight = true
 	try {
-		const ok = await switchToToken(previousProfile.token, true)
+		const dispatched = await loginWithToken(previousProfile.token, true)
+		if (dispatched) {
+			const signedIn = await waitForSessionSignIn(previousProfile.id, 5500)
+			if (signedIn) {
+				await cancelAutoCapture(storage)
+				return { restored: true, profile: previousProfile }
+			}
+		}
+
+		// Live sign-in from the Welcome screen did not complete; fall back to
+		// writing the token directly and reloading cleanly into the session.
 		await cancelAutoCapture(storage)
-		return ok
-			? { restored: true, profile: previousProfile }
-			: { restored: false }
+		if (restoreTokenViaReload(previousProfile.token)) {
+			return { restored: true, reloading: true, profile: previousProfile }
+		}
+
+		// Re-arm return pill so the user can retry if even reload fallback failed.
+		await storage.set(
+			{
+				...readConfig(storage),
+				pendingReturnProfileId: previousProfile.id,
+			},
+			true,
+		)
+		return { restored: false }
 	} finally {
 		autoCaptureInFlight = false
 	}
@@ -888,7 +913,7 @@ export async function handleStartupAutoCapture(
 	}
 
 	const res = await restorePreviousProfile(storage)
-	if (res.restored && res.profile) {
+	if (res.restored && res.profile && !res.reloading) {
 		return { action: 'restored', profile: res.profile }
 	}
 	return { action: 'none' }

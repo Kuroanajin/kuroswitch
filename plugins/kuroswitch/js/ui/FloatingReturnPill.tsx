@@ -62,21 +62,27 @@ export function FloatingReturnPill({
 	const handleReturn = async () => {
 		if (returning) return
 		setReturning(true)
-		const res = await restorePreviousProfile(storage)
-		setReturning(false)
-		if (res.restored && res.profile) {
-			notify(
-				'KUROSWITCH_RETURNED',
-				`Returned to @${res.profile.username}`,
-				'default',
-				'UserCircleIcon',
-			)
-		} else {
-			notify(
-				'KUROSWITCH_RETURN_ERR',
-				'Could not restore previous session.',
-				'critical',
-			)
+		try {
+			const res = await restorePreviousProfile(storage)
+			if (res.restored && res.profile) {
+				if (!res.reloading) {
+					notify(
+						'KUROSWITCH_RETURNED',
+						`Returned to @${res.profile.username}`,
+						'success',
+						'CircleCheckIcon',
+					)
+				}
+			} else {
+				notify(
+					'KUROSWITCH_RETURN_ERR',
+					'Could not restore previous session. Try again or restart Discord.',
+					'critical',
+					'CircleXIcon',
+				)
+			}
+		} finally {
+			setReturning(false)
 		}
 	}
 

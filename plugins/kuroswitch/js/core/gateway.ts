@@ -24,6 +24,11 @@ export interface UserStoreShape {
 
 interface TokenStoreModule {
 	getToken(): string | undefined
+	setToken?(token: string): void
+}
+
+interface LoginTokenModule {
+	loginToken(token: string): Promise<void> | void
 }
 
 interface TokenSwitchModule {
@@ -46,6 +51,7 @@ export type TokenVerifyResult =
 	| { status: 'error'; message: string }
 
 let cachedTokenMod: TokenStoreModule | undefined
+let cachedLoginTokenMod: LoginTokenModule | undefined
 let cachedSwitchTokenMod: TokenSwitchModule | undefined
 
 function getTokenModule(): TokenStoreModule | undefined {
@@ -56,6 +62,51 @@ function getTokenModule(): TokenStoreModule | undefined {
 		} catch {}
 	}
 	return cachedTokenMod
+}
+
+function getLoginTokenModule(): LoginTokenModule | undefined {
+	if (!cachedLoginTokenMod) {
+		try {
+			const [mod] = lookupModule(withProps<LoginTokenModule>('loginToken'))
+			if (mod) cachedLoginTokenMod = mod
+		} catch {}
+	}
+	return cachedLoginTokenMod
+}
+
+function waitForLoginTokenModule(
+	timeoutMs = 5000,
+): Promise<LoginTokenModule | undefined> {
+	const existing = getLoginTokenModule()
+	if (existing) return Promise.resolve(existing)
+
+	return new Promise(resolve => {
+		let settled = false
+		let unsub: (() => void) | undefined
+
+		const finish = (mod: LoginTokenModule | undefined) => {
+			if (settled) return
+			settled = true
+			clearTimeout(timer)
+			try {
+				unsub?.()
+			} catch {}
+			if (mod) cachedLoginTokenMod = mod
+			resolve(mod)
+		}
+
+		const timer = setTimeout(() => finish(getLoginTokenModule()), timeoutMs)
+
+		try {
+			unsub = getModules(withProps<LoginTokenModule>('loginToken'), mod => {
+				if (mod && typeof mod.loginToken === 'function') {
+					finish(mod)
+				}
+			})
+		} catch {
+			finish(undefined)
+		}
+	})
 }
 
 function getSwitchTokenModule(): TokenSwitchModule | undefined {
@@ -152,15 +203,146 @@ export async function switchToToken(
 		const mod = waitForModule
 			? await waitForSwitchTokenModule()
 			: getSwitchTokenModule()
-		if (typeof mod?.switchAccountToken !== 'function') {
-			console.error('[KuroSwitch] switchAccountToken module unavailable')
-			return false
+		if (typeof mod?.switchAccountToken === 'function') {
+			await mod.switchAccountToken(token)
+			return true
 		}
-		await mod.switchAccountToken(token)
-		return true
+		const loginMod = waitForModule
+			? await waitForLoginTokenModule()
+			: getLoginTokenModule()
+		if (typeof loginMod?.loginToken === 'function') {
+			await loginMod.loginToken(token)
+			return true
+		}
+		console.error('[KuroSwitch] No token switch/login module available')
+		return false
 	} catch (error) {
 		console.error(
 			'[KuroSwitch] switchAccountToken failed:',
+			formatSafeError(error),
+		)
+		return false
+	}
+}
+
+/**
+ * Signs in with a token preferring Discord's direct `loginToken` action over
+ * `switchAccountToken`. This avoids Discord's multi-account switch error toast
+ * ("Switch failed, sorry :(") when logging in from the logged-out Welcome /
+ * Login screen or dropping the local session.
+ */
+export async function loginWithToken(
+	token: string,
+	waitForModule = false,
+): Promise<boolean> {
+	if (isBotTokenFormat(token)) {
+		console.warn('[KuroSwitch] Blocked login attempt with a bot token.')
+		return false
+	}
+	try {
+		const loginMod = waitForModule
+			? await waitForLoginTokenModule(3000)
+			: getLoginTokenModule()
+		if (typeof loginMod?.loginToken === 'function') {
+			await loginMod.loginToken(token)
+			return true
+		}
+	} catch (error) {
+		console.warn(
+			'[KuroSwitch] loginToken failed, trying fallback:',
+			formatSafeError(error),
+		)
+	}
+
+	return switchToToken(token, waitForModule)
+}
+
+/**
+ * Waits until Discord actually finishes authenticating into `expectedUserId`
+ * (via UserStore / CONNECTION_OPEN / LOGIN_SUCCESS), returning `true` only on
+ * confirmed sign-in.
+ */
+export function waitForSessionSignIn(
+	expectedUserId: string,
+	timeoutMs = 5500,
+): Promise<boolean> {
+	const isSignedIn = () => {
+		const user = getActiveUser()
+		const token = getActiveToken()
+		return Boolean(
+			user?.id === expectedUserId && token && !isLocalResetPlaceholder(token),
+		)
+	}
+
+	if (isSignedIn()) return Promise.resolve(true)
+
+	return new Promise(resolve => {
+		let settled = false
+		const unsubs: Array<() => void> = []
+
+		const finish = (ok: boolean) => {
+			if (settled) return
+			settled = true
+			clearTimeout(timer)
+			clearInterval(poll)
+			for (const unsub of unsubs.splice(0)) {
+				try {
+					unsub()
+				} catch {}
+			}
+			resolve(ok)
+		}
+
+		const check = () => {
+			if (isSignedIn()) finish(true)
+		}
+
+		const timer = setTimeout(() => finish(isSignedIn()), timeoutMs)
+		const poll = setInterval(check, 250)
+
+		const userStore = getUserStore()
+		if (userStore?.addChangeListener) {
+			try {
+				userStore.addChangeListener(check)
+				unsubs.push(() => {
+					try {
+						userStore.removeChangeListener?.(check)
+					} catch {}
+				})
+			} catch {}
+		}
+
+		try {
+			unsubs.push(
+				onFluxEventDispatched('CONNECTION_OPEN', payload => {
+					setTimeout(check, 50)
+					return payload
+				}),
+				onFluxEventDispatched('LOGIN_SUCCESS', payload => {
+					setTimeout(check, 100)
+					return payload
+				}),
+			)
+		} catch {}
+	})
+}
+
+/**
+ * Last-resort restore when live `loginToken` / `switchAccountToken` cannot
+ * reconnect from the Welcome screen: writes the token directly via TokenManager
+ * and triggers a clean app reload.
+ */
+export function restoreTokenViaReload(token: string): boolean {
+	if (isBotTokenFormat(token)) return false
+	try {
+		const tokenMod = getTokenModule()
+		if (typeof tokenMod?.setToken !== 'function') return false
+		tokenMod.setToken(token)
+		setTimeout(() => triggerCleanReload(), 150)
+		return true
+	} catch (error) {
+		console.error(
+			'[KuroSwitch] restoreTokenViaReload failed:',
 			formatSafeError(error),
 		)
 		return false
@@ -176,7 +358,7 @@ export function isLocalResetPlaceholder(token: string | undefined): boolean {
  * endpoint, keeping saved tokens valid for switching back later.
  */
 export async function resetLocalSession(): Promise<boolean> {
-	return switchToToken(LOCAL_RESET_PLACEHOLDER)
+	return loginWithToken(LOCAL_RESET_PLACEHOLDER, false)
 }
 
 export function triggerCleanReload(): void {
