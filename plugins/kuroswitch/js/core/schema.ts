@@ -22,6 +22,10 @@ export interface KuroSwitchConfig {
 	order: string[]
 	/** Last active user ID before the most recent switch, used by YouBar Quick Flip. */
 	lastActiveId: string | null
+	/** When true, KuroSwitch automatically captures the next newly signed-in account. */
+	pendingAutoCapture: boolean
+	/** User ID that was active when auto-capture started, so it isn't re-captured before logout completes. */
+	pendingCaptureExcludeId: string | null
 	youBarShortcut: boolean
 	holdProfileTabForKuroSwitch: boolean
 	rememberLastProfile: boolean
@@ -37,6 +41,8 @@ export const DefaultConfig: KuroSwitchConfig = {
 	profiles: {},
 	order: [],
 	lastActiveId: null,
+	pendingAutoCapture: false,
+	pendingCaptureExcludeId: null,
 	youBarShortcut: true,
 	holdProfileTabForKuroSwitch: true,
 	rememberLastProfile: true,

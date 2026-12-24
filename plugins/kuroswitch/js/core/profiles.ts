@@ -2,6 +2,7 @@ import { decryptVaultAsync, encryptVaultAsync } from './cipher'
 import {
 	getActiveToken,
 	getActiveUser,
+	isLocalResetPlaceholder,
 	resetLocalSession,
 	signInWithPassword,
 	switchToToken,
@@ -39,7 +40,11 @@ export { detectBackupFormat, formatProfileName }
 
 type ConfigToggleKey = Exclude<
 	keyof KuroSwitchConfig,
-	'profiles' | 'order' | 'lastActiveId'
+	| 'profiles'
+	| 'order'
+	| 'lastActiveId'
+	| 'pendingAutoCapture'
+	| 'pendingCaptureExcludeId'
 >
 
 export function readConfig(
@@ -503,6 +508,102 @@ export async function verifyAllProfiles(
 
 export async function resetActiveSession(): Promise<boolean> {
 	return resetLocalSession()
+}
+
+let autoCaptureInFlight = false
+
+/**
+ * Saves the current active profile (so it is never lost), arms auto-capture for
+ * the next account signed in or registered, and opens Discord's official
+ * Welcome / Register / Login flow.
+ */
+export async function startNativeAuthAutoCapture(
+	storage: JsonStorage<KuroSwitchConfig>,
+	pluginId: string,
+): Promise<{ success: boolean; message: string }> {
+	const currentUser = getActiveUser()
+	const currentToken = getActiveToken()
+
+	if (currentUser && currentToken && !isLocalResetPlaceholder(currentToken)) {
+		await captureActiveProfile(storage, pluginId)
+	}
+
+	const latest = readConfig(storage)
+	await storage.set(
+		{
+			...latest,
+			pendingAutoCapture: true,
+			pendingCaptureExcludeId: currentUser?.id ?? null,
+		},
+		true,
+	)
+
+	const dropped = await resetLocalSession()
+	if (!dropped) {
+		await cancelAutoCapture(storage)
+		return {
+			success: false,
+			message: 'Could not open Discord sign-in / registration screen.',
+		}
+	}
+
+	return {
+		success: true,
+		message:
+			'Current account saved. Complete sign-up or login in Discord and KuroSwitch will add it automatically.',
+	}
+}
+
+export async function cancelAutoCapture(
+	storage: JsonStorage<KuroSwitchConfig>,
+): Promise<void> {
+	const current = readConfig(storage)
+	if (!current.pendingAutoCapture && current.pendingCaptureExcludeId === null) {
+		return
+	}
+	await storage.set(
+		{
+			...current,
+			pendingAutoCapture: false,
+			pendingCaptureExcludeId: null,
+		},
+		true,
+	)
+}
+
+/**
+ * Attempts to complete a pending Sign Up / Native Login auto-capture once
+ * Discord finishes authenticating into a new user session.
+ */
+export async function tryCompleteAutoCapture(
+	storage: JsonStorage<KuroSwitchConfig>,
+	pluginId: string,
+): Promise<Profile | null> {
+	if (autoCaptureInFlight) return null
+	const config = readConfig(storage)
+	if (!config.pendingAutoCapture) return null
+
+	const activeUser = getActiveUser()
+	const token = getActiveToken()
+
+	if (
+		!activeUser?.id ||
+		activeUser.id === config.pendingCaptureExcludeId ||
+		!token ||
+		isLocalResetPlaceholder(token) ||
+		!token.includes('.')
+	) {
+		return null
+	}
+
+	autoCaptureInFlight = true
+	try {
+		const res = await captureActiveProfile(storage, pluginId)
+		await cancelAutoCapture(storage)
+		return res.success && res.profile ? res.profile : null
+	} finally {
+		autoCaptureInFlight = false
+	}
 }
 
 export async function buildBackupJson(

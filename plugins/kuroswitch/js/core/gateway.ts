@@ -114,6 +114,10 @@ export async function switchToToken(token: string): Promise<boolean> {
 	}
 }
 
+export function isLocalResetPlaceholder(token: string | undefined): boolean {
+	return !token || token === LOCAL_RESET_PLACEHOLDER
+}
+
 /**
  * Drops only the active local session without calling Discord's server-side logout
  * endpoint, keeping saved tokens valid for switching back later.

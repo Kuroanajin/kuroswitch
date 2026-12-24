@@ -10,8 +10,9 @@ import {
 	completeMfaAndSaveProfile,
 	saveProfileByToken,
 	signInAndSaveProfile,
+	startNativeAuthAutoCapture,
 } from '../core/profiles'
-import { notify } from './feedback'
+import { confirmDialog, notify } from './feedback'
 import { SheetCloseButton, StatusBanner } from './ProfileBadge'
 import type { JsonStorage } from '@valenced/json-storage'
 import type { KuroSwitchConfig, MfaChallenge, MfaChannel } from '../core/schema'
@@ -177,6 +178,33 @@ function AddProfileSheetContent({
 		}
 	}
 
+	const handleNativeSignUpOrLogin = () => {
+		confirmDialog({
+			key: 'kuroswitch-native-signup-add',
+			title: 'Sign Up / Native Login + Auto-Add',
+			message:
+				'KuroSwitch will save your current account first, then open Discord’s official Register / Login screen. As soon as you finish signing up or logging in, the new account will be added automatically.',
+			confirmLabel: 'Continue',
+			onConfirm: async () => {
+				setBusy(true)
+				setError(null)
+				const res = await startNativeAuthAutoCapture(storage, pluginId)
+				setBusy(false)
+				if (res.success) {
+					ActionSheetActionCreators.hideAllActionSheets()
+					notify(
+						'KUROSWITCH_ARMED_CAPTURE',
+						'Current account saved — finish Sign Up or Login to auto-add.',
+						'default',
+						'UserPlusIcon',
+					)
+				} else {
+					setError(res.message)
+				}
+			},
+		})
+	}
+
 	const headerTitle =
 		titleOverride ??
 		(stage === 'mfa'
@@ -224,9 +252,17 @@ function AddProfileSheetContent({
 
 							<TableRowGroup title="ADD PROFILE">
 								<TableRow
+									icon={<TableRowAssetIcon name="PlusMediumIcon" />}
+									label="Sign Up / Native Login + Auto-Add"
+									subLabel="Opens Discord's official Register / Login screen and saves the new account automatically"
+									disabled={busy}
+									arrow
+									onPress={handleNativeSignUpOrLogin}
+								/>
+								<TableRow
 									icon={<TableRowAssetIcon name="UserPlusIcon" />}
 									label="Email & Password"
-									subLabel="Full 2FA support (Authenticator, SMS, Backup Codes)"
+									subLabel="Direct sign-in with 2FA support (Authenticator, SMS, Backup Codes)"
 									arrow
 									onPress={() => {
 										setError(null)
@@ -251,6 +287,16 @@ function AddProfileSheetContent({
 
 					{stage === 'password' && (
 						<>
+							{error?.includes('CAPTCHA') ? (
+								<Button
+									size="sm"
+									variant="secondary"
+									text="Continue with Native Login + Auto-Add"
+									disabled={busy}
+									onPress={handleNativeSignUpOrLogin}
+								/>
+							) : null}
+
 							<Stack spacing={12}>
 								<TextInput
 									label="Email or Phone"

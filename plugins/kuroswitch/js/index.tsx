@@ -1,6 +1,7 @@
 import { reconcileDiskMirror } from './core/mirror'
 import { quickFlipProfile } from './core/profiles'
 import { DefaultConfig } from './core/schema'
+import { attachAutoCapture } from './integrations/autoCapture'
 import { attachNotificationIsolation } from './integrations/notifications'
 import { attachProfileTabTrigger } from './integrations/profileTab'
 import { attachYouBarShortcut } from './integrations/youbar'
@@ -48,6 +49,14 @@ export default plugin<{ jsonStorage: KuroSwitchConfig }>({
 
 		cleanup(
 			attachNotificationIsolation(jsonStorage),
+			attachAutoCapture(jsonStorage, pluginId, profile => {
+				notify(
+					'KUROSWITCH_AUTO_CAPTURED',
+					`Auto-added @${profile.username} to KuroSwitch!`,
+					'success',
+					'CircleCheckIcon',
+				)
+			}),
 			attachYouBarShortcut(jsonStorage, {
 				onPress: openSwitcher,
 				onLongPress: handleQuickFlip,

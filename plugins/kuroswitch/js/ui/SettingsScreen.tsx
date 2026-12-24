@@ -6,6 +6,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { ScrollView, View } from 'react-native'
 import { getActiveUser } from '../core/gateway'
 import {
+	cancelAutoCapture,
 	captureActiveProfile,
 	formatProfileName,
 	listProfiles,
@@ -199,6 +200,26 @@ export default function SettingsScreen({
 							</View>
 						</Stack>
 					</Card>
+
+					{config.pendingAutoCapture && (
+						<TableRowGroup title="AUTO-ADD ARMED">
+							<TableRow
+								icon={<TableRowAssetIcon name="UserPlusIcon" />}
+								label="Waiting for New Sign-Up / Login"
+								subLabel="The next new account signed into Discord will be added automatically"
+								trailing={
+									<Button
+										size="sm"
+										variant="secondary"
+										text="Cancel"
+										onPress={() => {
+											void cancelAutoCapture(storage)
+										}}
+									/>
+								}
+							/>
+						</TableRowGroup>
+					)}
 
 					{profiles.length >= 5 && (
 						<SearchInput

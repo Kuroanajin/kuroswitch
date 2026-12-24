@@ -10,7 +10,8 @@ KuroSwitch manages your saved Discord profiles independently without touching Di
 
 - **YouBar Shortcut & Quick Flip**: Tap the YouBar icon to open KuroSwitch, or **long-press** it to flip directly back to your previous profile.
 - **Profile Tab Trigger**: Long-press the bottom You/Profile tab to open KuroSwitch (toggleable in Settings).
-- **Flexible Sign-In**:
+- **Flexible Sign-In & Sign-Up**:
+  - **Sign Up / Native Login + Auto-Add**: Saves your current account first, opens Discord's official Register / Login screen (handling CAPTCHAs and registration natively), and automatically captures and adds the newly signed-in account.
   - **Capture / Refresh Active Session** in one tap (updates existing profiles without losing custom tags or order).
   - **Email & Password Sign-In** with full **2FA** support (Authenticator TOTP, SMS verification with send button, and 8-character Backup Codes).
   - **Direct Token Input** supporting both user and bot tokens (with one-tap clipboard paste).
@@ -49,7 +50,7 @@ Once published to GitHub Pages, add the repository URL in Valenced:
 Build the archive locally with `bun run package`, which outputs:
 
 ```text
-build/dist/kuroana.kuroswitch@1.0.0.zip
+build/dist/kuroana.kuroswitch@<version>.zip
 ```
 
 Serve it to your phone over ADB (see [Local Testing via ADB](#local-testing-via-adb)) or import it through Valenced's plugin installer.
@@ -63,6 +64,7 @@ Serve it to your phone over ADB (see [Local Testing via ADB](#local-testing-via-
 Open **Settings → Valenced → Plugins → KuroSwitch** (or open KuroSwitch from the YouBar):
 
 - **Capture Active**: Saves your currently signed-in account's token in one tap. If it is already saved, tapping **Refresh** updates its token while preserving its custom tag and list position.
+- **+ Add → Sign Up / Native Login + Auto-Add**: Saves your active account, opens Discord's official Register / Login flow, and automatically adds the new account to KuroSwitch once Discord finishes signing in.
 - **+ Add → Email & Password**: Signs in directly via Discord's auth API. If 2FA is enabled, KuroSwitch automatically prompts for an Authenticator (TOTP), SMS, or Backup code.
 - **+ Add → User or Bot Token**: Validates a pasted token against `/users/@me` and adds or updates the profile.
 
@@ -125,7 +127,7 @@ bun run lint           # Biome lint and format check
 bun run lint:fix       # Auto-format and apply safe Biome fixes
 bun test               # Run cipher and profile reducer unit tests
 bun run build          # Bundle JS -> plugins/kuroswitch/build/js/index.js
-bun run package        # Build & package -> build/dist/kuroana.kuroswitch@1.0.0.zip
+bun run package        # Build & package -> build/dist/kuroana.kuroswitch@<version>.zip
 bun run serve          # Serve a local Valenced repository (index.json + ZIP)
 ```
 
