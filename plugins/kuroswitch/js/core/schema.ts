@@ -22,13 +22,12 @@ export interface Profile {
 	discriminator: string
 	avatar: string | null
 	displayName: string
-	/** Raw Discord user or bot token. */
+	/** Raw Discord user account token. */
 	token: string
 	addedAt: number
 	updatedAt?: number
 	/** Epoch ms when this account was last active or switched to. */
 	lastUsedAt?: number
-	isBot?: boolean
 	/** Custom tag (e.g. "Main", "Gaming", "Dev"). */
 	label?: string
 	/** Optional pill accent color for the custom tag. */

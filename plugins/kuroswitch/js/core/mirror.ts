@@ -37,7 +37,13 @@ export function writeDiskMirror(
 
 	const savedProfiles: Record<string, Profile> = {}
 	for (const [id, profile] of Object.entries(current.profiles ?? {})) {
-		if (profile?.id && profile.token) {
+		const legacyBot = (profile as Profile & { isBot?: boolean }).isBot === true
+		if (
+			profile?.id &&
+			profile.token &&
+			!legacyBot &&
+			!/^Bot\s+/i.test(profile.token.trim())
+		) {
 			savedProfiles[id] = profile
 		}
 	}
@@ -92,7 +98,18 @@ export async function reconcileDiskMirror(
 						: Object.keys(diskProfiles)
 
 					const absorb = (profile: Profile | undefined) => {
-						if (!profile?.id || !profile.token || !profile.username) return
+						const legacyBot =
+							(profile as (Profile & { isBot?: boolean }) | undefined)
+								?.isBot === true
+						if (
+							!profile?.id ||
+							!profile.token ||
+							!profile.username ||
+							legacyBot ||
+							/^Bot\s+/i.test(profile.token.trim())
+						) {
+							return
+						}
 						if (!mergedProfiles[profile.id]) {
 							mergedProfiles[profile.id] = profile
 							if (!mergedOrder.includes(profile.id)) {

@@ -227,7 +227,7 @@ function AddProfileSheetContent({
 								<TableRow
 									icon={<TableRowAssetIcon name="ShieldUserIcon" />}
 									label="Use Token"
-									subLabel="Add a Discord user or bot token directly"
+									subLabel="Add a Discord user token directly"
 									arrow
 									onPress={() => {
 										setError(null)
@@ -245,7 +245,7 @@ function AddProfileSheetContent({
 									label="Discord Token"
 									value={token}
 									onChange={setToken}
-									placeholder="Paste user or bot token..."
+									placeholder="Paste user token..."
 									secureTextEntry
 									editable={!busy}
 								/>
@@ -260,7 +260,7 @@ function AddProfileSheetContent({
 									label="Tag (Optional)"
 									value={label}
 									onChange={setLabel}
-									placeholder="e.g. Main, Alt, Bot"
+									placeholder="e.g. Main, Alt, Gaming"
 									editable={!busy}
 								/>
 							</Stack>

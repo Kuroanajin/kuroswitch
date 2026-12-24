@@ -7,6 +7,7 @@ import {
 import {
 	getActiveToken,
 	getActiveUser,
+	isBotTokenFormat,
 	isLocalResetPlaceholder,
 	resetLocalSession,
 	scheduleReloadAfterSwitch,
@@ -118,7 +119,16 @@ export function listProfiles(
 	const out: Profile[] = []
 
 	const append = (profile: Profile) => {
-		if (!profile?.id || !profile.token || seen.has(profile.id)) return
+		const legacyBot = (profile as Profile & { isBot?: boolean }).isBot === true
+		if (
+			!profile?.id ||
+			!profile.token ||
+			legacyBot ||
+			isBotTokenFormat(profile.token) ||
+			seen.has(profile.id)
+		) {
+			return
+		}
 		seen.add(profile.id)
 
 		if (activeUser && activeUser.id === profile.id) {
@@ -472,9 +482,7 @@ export async function verifySingleProfile(
 		return { status: 'error', message: 'Profile not found.' }
 	}
 
-	const check = await verifyToken(existing.token, {
-		allowBotFallback: existing.isBot === true,
-	})
+	const check = await verifyToken(existing.token)
 	const now = Date.now()
 	const fresh = readConfig(storage)
 	const latest = fresh.profiles[profileId]
@@ -494,7 +502,6 @@ export async function verifySingleProfile(
 					avatar: check.user.avatar,
 					displayName: check.user.displayName,
 					token: check.user.token,
-					isBot: check.user.isBot,
 					health: 'valid',
 					checkedAt: now,
 					updatedAt: now,
@@ -558,16 +565,12 @@ export async function verifyAllProfiles(
 			username: target.username,
 		})
 
-		let res = await verifyToken(target.token, {
-			allowBotFallback: target.isBot === true,
-		})
+		let res = await verifyToken(target.token)
 		if (res.status === 'ratelimited') {
 			const waitMs = Math.min(Math.max(res.retryAfterMs, 500), 3000)
 			await sleep(waitMs)
 			if (!options?.isCancelled?.()) {
-				res = await verifyToken(target.token, {
-					allowBotFallback: target.isBot === true,
-				})
+				res = await verifyToken(target.token)
 			}
 		}
 
@@ -580,7 +583,6 @@ export async function verifyAllProfiles(
 				avatar: res.user.avatar,
 				displayName: res.user.displayName,
 				token: res.user.token,
-				isBot: res.user.isBot,
 				health: 'valid',
 				checkedAt: now,
 				updatedAt: now,
@@ -906,7 +908,6 @@ export async function buildBackupJson(
 		addedAt: p.addedAt || Date.now(),
 		updatedAt: p.updatedAt,
 		lastUsedAt: p.lastUsedAt,
-		isBot: p.isBot,
 		label: p.label,
 		labelColor: p.labelColor,
 		memo: p.memo,
@@ -1133,6 +1134,32 @@ export async function clearPinCode(
 	await storage.set({ ...current, pinDigest: null }, true)
 	pinUnlockedUntil = 0
 	return { success: true, message: 'PIN lock disabled.' }
+}
+
+/**
+ * Removes any legacy bot profiles stored from earlier versions so they are
+ * permanently purged from both JsonStorage and the local disk mirror.
+ */
+export async function purgeLegacyBotProfiles(
+	storage: JsonStorage<KuroSwitchConfig>,
+	pluginId: string,
+): Promise<number> {
+	const current = await ensureConfigLoaded(storage)
+	const botIds: string[] = []
+	for (const [id, profile] of Object.entries(current.profiles ?? {})) {
+		const legacyBot = (profile as Profile & { isBot?: boolean }).isBot === true
+		if (legacyBot || isBotTokenFormat(profile?.token)) {
+			botIds.push(id)
+		}
+	}
+	if (botIds.length === 0) return 0
+
+	let next = current
+	for (const id of botIds) {
+		next = removeProfileFromConfig(next, id)
+	}
+	await commitConfig(storage, pluginId, next)
+	return botIds.length
 }
 
 /**

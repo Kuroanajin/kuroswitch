@@ -1,7 +1,12 @@
 import { AppState } from 'react-native'
 import { cancelScheduledReload, getActiveUser } from './core/gateway'
 import { reconcileDiskMirror } from './core/mirror'
-import { lockPinSession, quickFlipProfile, readConfig } from './core/profiles'
+import {
+	lockPinSession,
+	purgeLegacyBotProfiles,
+	quickFlipProfile,
+	readConfig,
+} from './core/profiles'
 import { DefaultConfig } from './core/schema'
 import { attachAutoCapture } from './integrations/autoCapture'
 import { attachNotificationIsolation } from './integrations/notifications'
@@ -26,13 +31,22 @@ export default plugin<{ jsonStorage: KuroSwitchConfig }>({
 
 		const pluginId = pluginMeta.manifest.id
 
-		void reconcileDiskMirror(pluginId, jsonStorage).then(restored => {
-			if (restored > 0) {
-				logger.info(
-					`[KuroSwitch] Restored ${restored} profile(s) from local disk mirror.`,
-				)
-			}
-		})
+		void reconcileDiskMirror(pluginId, jsonStorage)
+			.then(restored => {
+				if (restored > 0) {
+					logger.info(
+						`[KuroSwitch] Restored ${restored} profile(s) from local disk mirror.`,
+					)
+				}
+				return purgeLegacyBotProfiles(jsonStorage, pluginId)
+			})
+			.then(purged => {
+				if (purged > 0) {
+					logger.info(
+						`[KuroSwitch] Purged ${purged} unsupported legacy bot profile(s).`,
+					)
+				}
+			})
 
 		const openSwitcher = () => {
 			requirePinUnlocked(jsonStorage, () => {

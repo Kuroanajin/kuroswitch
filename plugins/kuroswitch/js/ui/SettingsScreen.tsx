@@ -9,6 +9,7 @@ import { getActiveUser } from '../core/gateway'
 import {
 	cancelAutoCapture,
 	captureActiveProfile,
+	deleteProfile,
 	formatProfileName,
 	isPinEnabled,
 	isPinUnlocked,
@@ -76,6 +77,7 @@ export default function SettingsScreen({
 	const [search, setSearch] = useState('')
 	const [capturing, setCapturing] = useState(false)
 	const [switchingId, setSwitchingId] = useState<string | null>(null)
+	const [lastVerifyNote, setLastVerifyNote] = useState<string | null>(null)
 	const [, setPinTick] = useState(0)
 	const [checkProgress, setCheckProgress] = useState<BulkCheckProgress | null>(
 		null,
@@ -84,7 +86,9 @@ export default function SettingsScreen({
 	const pinEnabled = isPinEnabled(storage)
 	const pinUnlocked = isPinUnlocked(storage)
 	const vaultLocked = pinEnabled && !pinUnlocked
-	const moreIcon = getAssetIdByName('MoreHorizontalIcon')
+	const editIcon =
+		getAssetIdByName('PencilIcon') ?? getAssetIdByName('MoreHorizontalIcon')
+	const trashIcon = getAssetIdByName('TrashIcon')
 
 	const unmountedRef = useRef(false)
 	useEffect(() => {
@@ -127,38 +131,88 @@ export default function SettingsScreen({
 	}
 
 	const handleCaptureActive = async () => {
+		if (capturing) return
 		setCapturing(true)
-		const res = await captureActiveProfile(storage, pluginId)
-		if (!unmountedRef.current) setCapturing(false)
-		notify(
-			'KUROSWITCH_CAPTURE_ACTIVE',
-			res.message,
-			res.success ? 'success' : 'critical',
-			res.success ? 'CircleCheckIcon' : 'CircleXIcon',
-		)
+		try {
+			const res = await captureActiveProfile(storage, pluginId)
+			notify(
+				'KUROSWITCH_CAPTURE_ACTIVE',
+				res.message,
+				res.success ? 'success' : 'critical',
+				res.success ? 'CircleCheckIcon' : 'CircleXIcon',
+			)
+		} catch {
+			notify(
+				'KUROSWITCH_CAPTURE_ACTIVE',
+				'Could not refresh active session.',
+				'critical',
+				'CircleXIcon',
+			)
+		} finally {
+			if (!unmountedRef.current) setCapturing(false)
+		}
 	}
 
 	const handleBulkVerify = async () => {
 		if (checkProgress || verifiableCount === 0) return
 		setCheckProgress({ completed: 0, total: verifiableCount, username: '' })
 
-		const summary = await verifyAllProfiles(storage, pluginId, {
-			onProgress: p => {
-				if (!unmountedRef.current) setCheckProgress(p)
-			},
-			isCancelled: () => unmountedRef.current,
+		try {
+			const summary = await verifyAllProfiles(storage, pluginId, {
+				onProgress: p => {
+					if (!unmountedRef.current) setCheckProgress(p)
+				},
+				isCancelled: () => unmountedRef.current,
+			})
+
+			if (summary.cancelled) return
+
+			const summaryText = `Verified ${verifiableCount}: ${summary.valid} ok, ${summary.invalid} expired, ${summary.error} failed.`
+			if (!unmountedRef.current) setLastVerifyNote(summaryText)
+
+			const hasIssues = summary.invalid > 0 || summary.error > 0
+			notify(
+				'KUROSWITCH_BULK_VERIFY',
+				summaryText,
+				hasIssues ? 'critical' : 'success',
+				hasIssues ? 'WarningIcon' : 'CircleCheckIcon',
+			)
+		} catch {
+			notify(
+				'KUROSWITCH_BULK_VERIFY',
+				'Token verification failed. Try again.',
+				'critical',
+				'CircleXIcon',
+			)
+		} finally {
+			if (!unmountedRef.current) setCheckProgress(null)
+		}
+	}
+
+	const handleRemoveProfile = (profile: Profile) => {
+		const execute = async () => {
+			await deleteProfile(storage, pluginId, profile.id)
+			notify(
+				'KUROSWITCH_REMOVED',
+				`Removed @${profile.username}.`,
+				'default',
+				'TrashIcon',
+			)
+		}
+
+		if (!config.confirmRemoval) {
+			void execute()
+			return
+		}
+
+		confirmDialog({
+			key: `kuroswitch-remove-${profile.id}`,
+			title: 'Remove Profile',
+			message: `Remove @${profile.username} from KuroSwitch?`,
+			confirmLabel: 'Remove',
+			destructive: true,
+			onConfirm: execute,
 		})
-
-		if (!unmountedRef.current) setCheckProgress(null)
-		if (summary.cancelled) return
-
-		const hasIssues = summary.invalid > 0 || summary.error > 0
-		notify(
-			'KUROSWITCH_BULK_VERIFY',
-			`Verified ${verifiableCount}: ${summary.valid} ok, ${summary.invalid} expired, ${summary.error} failed.`,
-			hasIssues ? 'critical' : 'success',
-			hasIssues ? 'WarningIcon' : 'CircleCheckIcon',
-		)
 	}
 
 	const handleResetSession = () => {
@@ -413,21 +467,47 @@ export default function SettingsScreen({
 												<Text variant="body-sm/normal" color="text-muted">
 													Switching...
 												</Text>
-											) : moreIcon != null ? (
-												<IconButton
-													size="sm"
-													variant="tertiary"
-													icon={moreIcon}
-													accessibilityLabel={`Manage ${profile.username}`}
-													onPress={() =>
-														openProfileEditorSheet(
-															storage,
-															pluginId,
-															profile.id,
-														)
-													}
-												/>
-											) : undefined
+											) : (
+												<View
+													style={{
+														flexDirection: 'row',
+														alignItems: 'center',
+														gap: 4,
+													}}
+												>
+													{editIcon != null && (
+														<IconButton
+															size="sm"
+															variant="tertiary"
+															icon={editIcon}
+															accessibilityLabel={`Edit ${profile.username}`}
+															onPress={() =>
+																openProfileEditorSheet(
+																	storage,
+																	pluginId,
+																	profile.id,
+																)
+															}
+														/>
+													)}
+													{trashIcon != null ? (
+														<IconButton
+															size="sm"
+															variant="destructive"
+															icon={trashIcon}
+															accessibilityLabel={`Remove ${profile.username}`}
+															onPress={() => handleRemoveProfile(profile)}
+														/>
+													) : (
+														<Button
+															size="sm"
+															variant="destructive"
+															text="Remove"
+															onPress={() => handleRemoveProfile(profile)}
+														/>
+													)}
+												</View>
+											)
 										}
 									/>
 								)
@@ -442,7 +522,10 @@ export default function SettingsScreen({
 										? `Checking ${checkProgress.completed + 1}/${checkProgress.total}${checkProgress.username ? ` (@${checkProgress.username})` : ''}...`
 										: 'Verify All Tokens'
 								}
-								subLabel="Checks validity with rate-limit protection and refreshes avatars"
+								subLabel={
+									lastVerifyNote ??
+									'Checks validity with rate-limit protection and refreshes avatars'
+								}
 								disabled={checkProgress !== null}
 								onPress={handleBulkVerify}
 							/>

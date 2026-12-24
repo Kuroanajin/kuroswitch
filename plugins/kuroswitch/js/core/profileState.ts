@@ -108,7 +108,6 @@ export function mergeProfileRecord(
 			incoming.lastUsedAt !== undefined
 				? incoming.lastUsedAt
 				: existing?.lastUsedAt,
-		isBot: incoming.isBot ?? existing?.isBot,
 		label: incoming.label !== undefined ? incoming.label : existing?.label,
 		labelColor:
 			incoming.labelColor !== undefined
@@ -247,8 +246,14 @@ export function applyImportedRecords(
 	let skipped = 0
 
 	for (const item of ordered) {
-		const token = item.token
-		if (!item.id || !item.username || !token?.includes('.')) {
+		const token = item.token?.trim()
+		if (
+			!item.id ||
+			!item.username ||
+			!token?.includes('.') ||
+			item.isBot === true ||
+			/^Bot\s+/i.test(token)
+		) {
 			skipped++
 			continue
 		}
@@ -276,7 +281,6 @@ export function applyImportedRecords(
 			addedAt: existing?.addedAt ?? item.addedAt ?? now,
 			updatedAt: now,
 			lastUsedAt: item.lastUsedAt ?? existing?.lastUsedAt,
-			isBot: item.isBot,
 			label: importedLabel ?? existing?.label,
 			labelColor: importedColor ?? existing?.labelColor,
 			memo: importedMemo ?? existing?.memo,

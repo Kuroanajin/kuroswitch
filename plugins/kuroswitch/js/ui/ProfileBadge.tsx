@@ -141,7 +141,7 @@ export function ProfileHeadline({
 	profile,
 }: {
 	title: string
-	profile: Pick<Profile, 'isBot' | 'label' | 'labelColor' | 'health'>
+	profile: Pick<Profile, 'label' | 'labelColor' | 'health'>
 }) {
 	const tagBg =
 		profile.labelColor && profile.labelColor in TAG_COLORS
@@ -160,7 +160,6 @@ export function ProfileHeadline({
 			<Text variant="heading-sm/semibold" color="text-default">
 				{title}
 			</Text>
-			{profile.isBot && <TagPill text="BOT" backgroundColor="#5865F2" />}
 			{profile.label ? (
 				<TagPill text={profile.label} backgroundColor={tagBg} />
 			) : null}

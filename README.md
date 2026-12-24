@@ -13,7 +13,7 @@ KuroSwitch manages your saved Discord profiles independently without touching Di
 - **Simple Sign-In & Sign-Up**:
   - **Sign In / Sign Up**: Saves your current account first, opens Discord's official Login / Register screen (handling 2FA, passkeys, CAPTCHAs, and new account sign-up natively), and shows a compact floating **`← Back to @username`** pill in the top-right corner (which automatically hides while toasts are shown) so you can cancel in one tap, with automatic restore on restart as backup. Once done, the new account is saved automatically.
   - **Save / Update Active Account** in one tap right from the top card.
-  - **Use Token** supporting both user and bot tokens (with one-tap clipboard paste).
+  - **Use Token** for Discord user account tokens (with one-tap clipboard paste; bot tokens are rejected).
 - **Anti-Logout Guards & Auto-Sync**:
   - **Unsaved Session Guard**: Prompts to **Save & Switch** if your active account isn't saved in KuroSwitch yet.
   - **Expired Token Guard**: Warns before switching into an expired profile, offering 1-tap **Sign In to Refresh** or **Replace Token**.
@@ -71,7 +71,7 @@ Open **Settings → Valenced → Plugins → KuroSwitch** (or open KuroSwitch fr
 
 - **Save / Update Active Account**: Tap **Save** (or **Update**) on the active account card to save or refresh the currently signed-in account in one tap.
 - **Add → Sign In / Sign Up**: Saves your active account, opens Discord's official Sign In / Register screen with a floating **`← Back to @username`** pill in the top-right corner to return at any time, and auto-adds the new account once finished.
-- **Add → Use Token**: Validates a pasted user or bot token against `/users/@me` and adds or updates the profile.
+- **Add → Use Token**: Validates a pasted Discord user account token against `/users/@me` and adds or updates the profile (bot tokens are rejected).
 
 ### 2. Switching Accounts
 

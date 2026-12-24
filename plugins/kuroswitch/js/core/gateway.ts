@@ -37,7 +37,6 @@ export interface VerifiedDiscordUser {
 	avatar: string | null
 	displayName: string
 	token: string
-	isBot: boolean
 }
 
 export type TokenVerifyResult =
@@ -137,10 +136,18 @@ export function getActiveToken(): string | undefined {
 	}
 }
 
+export function isBotTokenFormat(token: string | undefined): boolean {
+	return Boolean(token && /^Bot\s+/i.test(token.trim()))
+}
+
 export async function switchToToken(
 	token: string,
 	waitForModule = false,
 ): Promise<boolean> {
+	if (isBotTokenFormat(token)) {
+		console.warn('[KuroSwitch] Blocked switch attempt with a bot token.')
+		return false
+	}
 	try {
 		const mod = waitForModule
 			? await waitForSwitchTokenModule()
@@ -290,7 +297,6 @@ async function fetchWithTimeout(
 
 export async function verifyToken(
 	rawToken: string,
-	options?: { allowBotFallback?: boolean },
 ): Promise<TokenVerifyResult> {
 	const cleaned = rawToken
 		.trim()
@@ -299,32 +305,20 @@ export async function verifyToken(
 	if (!cleaned) {
 		return { status: 'invalid', message: 'Provide a non-empty token.' }
 	}
-
-	const allowBotFallback = options?.allowBotFallback ?? true
-	let isBot = cleaned.startsWith('Bot ')
-	let authHeader = cleaned
+	if (isBotTokenFormat(cleaned)) {
+		return {
+			status: 'invalid',
+			message: 'Bot tokens are not supported. Use a Discord user token.',
+		}
+	}
 
 	try {
-		let res = await fetchWithTimeout(`${API_BASE}/users/@me`, {
+		const res = await fetchWithTimeout(`${API_BASE}/users/@me`, {
 			headers: {
-				Authorization: authHeader,
+				Authorization: cleaned,
 				'Content-Type': 'application/json',
 			},
 		})
-
-		if (res.status === 401 && !isBot && allowBotFallback) {
-			const botAttempt = await fetchWithTimeout(`${API_BASE}/users/@me`, {
-				headers: {
-					Authorization: `Bot ${cleaned}`,
-					'Content-Type': 'application/json',
-				},
-			})
-			if (botAttempt.ok) {
-				res = botAttempt
-				isBot = true
-				authHeader = `Bot ${cleaned}`
-			}
-		}
 
 		if (res.status === 429) {
 			const body = (await res.json().catch(() => ({}))) as {
@@ -359,6 +353,13 @@ export async function verifyToken(
 			bot?: boolean
 		}
 
+		if (data.bot) {
+			return {
+				status: 'invalid',
+				message: 'Bot accounts are not supported on the Discord mobile client.',
+			}
+		}
+
 		if (!data.id || !data.username) {
 			return {
 				status: 'error',
@@ -374,8 +375,7 @@ export async function verifyToken(
 				discriminator: data.discriminator || '0',
 				avatar: data.avatar ?? null,
 				displayName: data.global_name || data.username,
-				token: authHeader,
-				isBot: isBot || Boolean(data.bot),
+				token: cleaned,
 			},
 		}
 	} catch (error) {

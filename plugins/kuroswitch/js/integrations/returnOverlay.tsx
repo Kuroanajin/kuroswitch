@@ -97,6 +97,7 @@ export function attachReturnOverlay(
 				track(
 					before(target, 'open', args => {
 						markToastVisible(extractToastDuration(args))
+						return args
 					}),
 				)
 			} catch {}
@@ -107,6 +108,7 @@ export function attachReturnOverlay(
 				track(
 					before(target, 'openMana', args => {
 						markToastVisible(extractToastDuration(args))
+						return args
 					}),
 				)
 			} catch {}
@@ -115,8 +117,9 @@ export function attachReturnOverlay(
 		if (typeof target.close === 'function') {
 			try {
 				track(
-					before(target, 'close', () => {
+					before(target, 'close', args => {
 						markToastHidden()
+						return args
 					}),
 				)
 			} catch {}

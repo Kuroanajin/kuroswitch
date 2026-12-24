@@ -24,6 +24,7 @@ import {
 	describeProfile,
 	ProfileAvatar,
 	SheetCloseButton,
+	StatusBanner,
 } from './ProfileBadge'
 import { runSwitchFlow } from './switchFlow'
 import type { JsonStorage } from '@valenced/json-storage'
@@ -75,6 +76,10 @@ function ProfileEditorSheetContent({
 	)
 	const [memoDraft, setMemoDraft] = useState(profile?.memo ?? '')
 	const [busyTask, setBusyTask] = useState<string | null>(null)
+	const [verifyFeedback, setVerifyFeedback] = useState<{
+		kind: 'success' | 'error'
+		message: string
+	} | null>(null)
 
 	const close = () => {
 		ActionSheetActionCreators.hideActionSheet(SHEET_KEY)
@@ -131,15 +136,29 @@ function ProfileEditorSheetContent({
 	}
 
 	const handleVerify = async () => {
+		if (busyTask !== null) return
 		setBusyTask('verify')
-		const res = await verifySingleProfile(storage, pluginId, profile.id)
-		setBusyTask(null)
-		notify(
-			'KUROSWITCH_VERIFY',
-			res.message,
-			res.status === 'valid' ? 'success' : 'critical',
-			res.status === 'valid' ? 'CircleCheckIcon' : 'CircleXIcon',
-		)
+		setVerifyFeedback(null)
+		try {
+			const res = await verifySingleProfile(storage, pluginId, profile.id)
+			const ok = res.status === 'valid'
+			setVerifyFeedback({
+				kind: ok ? 'success' : 'error',
+				message: res.message,
+			})
+			notify(
+				'KUROSWITCH_VERIFY',
+				res.message,
+				ok ? 'success' : 'critical',
+				ok ? 'CircleCheckIcon' : 'CircleXIcon',
+			)
+		} catch {
+			const message = 'Token check failed. Try again.'
+			setVerifyFeedback({ kind: 'error', message })
+			notify('KUROSWITCH_VERIFY', message, 'critical', 'CircleXIcon')
+		} finally {
+			setBusyTask(null)
+		}
 	}
 
 	const handleSignInRefresh = () => {
@@ -277,6 +296,13 @@ function ProfileEditorSheetContent({
 				keyboardShouldPersistTaps="handled"
 			>
 				<Stack spacing={16}>
+					{verifyFeedback ? (
+						<StatusBanner
+							kind={verifyFeedback.kind}
+							message={verifyFeedback.message}
+						/>
+					) : null}
+
 					{!isActive && (
 						<Button
 							variant="primary"

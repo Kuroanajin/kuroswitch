@@ -7,6 +7,7 @@ import { ScrollView, View } from 'react-native'
 import { getActiveUser } from '../core/gateway'
 import {
 	captureActiveProfile,
+	deleteProfile,
 	formatProfileName,
 	listProfiles,
 	readConfig,
@@ -14,7 +15,7 @@ import {
 } from '../core/profiles'
 import { useDiscordStores } from '../hooks/useDiscordStores'
 import { openAddProfileSheet } from './AddProfileSheet'
-import { notify } from './feedback'
+import { confirmDialog, notify } from './feedback'
 import {
 	describeProfile,
 	ProfileAvatar,
@@ -93,18 +94,50 @@ function SwitcherSheetContent({ storage, pluginId }: SwitcherSheetProps) {
 	}
 
 	const handleCapture = async () => {
+		if (capturing) return
 		setCapturing(true)
-		const res = await captureActiveProfile(storage, pluginId)
-		setCapturing(false)
-		notify(
-			'KUROSWITCH_CAPTURE',
-			res.message,
-			res.success ? 'success' : 'critical',
-			res.success ? 'CircleCheckIcon' : 'CircleXIcon',
-		)
+		try {
+			const res = await captureActiveProfile(storage, pluginId)
+			notify(
+				'KUROSWITCH_CAPTURE',
+				res.message,
+				res.success ? 'success' : 'critical',
+				res.success ? 'CircleCheckIcon' : 'CircleXIcon',
+			)
+		} finally {
+			setCapturing(false)
+		}
 	}
 
-	const moreIcon = getAssetIdByName('MoreHorizontalIcon')
+	const handleRemove = (profile: Profile) => {
+		const execute = async () => {
+			await deleteProfile(storage, pluginId, profile.id)
+			notify(
+				'KUROSWITCH_REMOVED',
+				`Removed @${profile.username}.`,
+				'default',
+				'TrashIcon',
+			)
+		}
+
+		if (!config.confirmRemoval) {
+			void execute()
+			return
+		}
+
+		confirmDialog({
+			key: `kuroswitch-remove-${profile.id}`,
+			title: 'Remove Profile',
+			message: `Remove @${profile.username} from KuroSwitch?`,
+			confirmLabel: 'Remove',
+			destructive: true,
+			onConfirm: execute,
+		})
+	}
+
+	const editIcon =
+		getAssetIdByName('PencilIcon') ?? getAssetIdByName('MoreHorizontalIcon')
+	const trashIcon = getAssetIdByName('TrashIcon')
 	const subtitle =
 		profiles.length >= 2 && config.youBarShortcut && config.rememberLastProfile
 			? 'Tap to switch • Hold YouBar icon to Quick Flip'
@@ -198,21 +231,47 @@ function SwitcherSheetContent({ storage, pluginId }: SwitcherSheetProps) {
 												<Text variant="body-sm/normal" color="text-muted">
 													Switching...
 												</Text>
-											) : moreIcon != null ? (
-												<IconButton
-													size="sm"
-													variant="tertiary"
-													icon={moreIcon}
-													accessibilityLabel={`Manage ${profile.username}`}
-													onPress={() =>
-														openProfileEditorSheet(
-															storage,
-															pluginId,
-															profile.id,
-														)
-													}
-												/>
-											) : undefined
+											) : (
+												<View
+													style={{
+														flexDirection: 'row',
+														alignItems: 'center',
+														gap: 4,
+													}}
+												>
+													{editIcon != null && (
+														<IconButton
+															size="sm"
+															variant="tertiary"
+															icon={editIcon}
+															accessibilityLabel={`Edit ${profile.username}`}
+															onPress={() =>
+																openProfileEditorSheet(
+																	storage,
+																	pluginId,
+																	profile.id,
+																)
+															}
+														/>
+													)}
+													{trashIcon != null ? (
+														<IconButton
+															size="sm"
+															variant="destructive"
+															icon={trashIcon}
+															accessibilityLabel={`Remove ${profile.username}`}
+															onPress={() => handleRemove(profile)}
+														/>
+													) : (
+														<Button
+															size="sm"
+															variant="destructive"
+															text="Remove"
+															onPress={() => handleRemove(profile)}
+														/>
+													)}
+												</View>
+											)
 										}
 									/>
 								)

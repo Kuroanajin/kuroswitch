@@ -295,4 +295,35 @@ describe('KuroSwitch profile state reducers', () => {
 			removeProfileFromConfig(withReturn, '50').pendingReturnProfileId,
 		).toBeNull()
 	})
+
+	it('rejects bot records and Bot-prefixed tokens during import', () => {
+		const res = applyImportedRecords(
+			DefaultConfig,
+			[
+				{
+					id: '70',
+					username: 'helper_bot',
+					token: 'a.b.c',
+					isBot: true,
+				},
+				{
+					id: '71',
+					username: 'prefixed_bot',
+					token: 'Bot aaa.bbb.ccc',
+				},
+				{
+					id: '72',
+					username: 'real_user',
+					token: 'user.tok.en1',
+				},
+			],
+			['70', '71', '72'],
+			true,
+			80_000,
+		)
+
+		expect(res.imported).toBe(1)
+		expect(res.skipped).toBe(2)
+		expect(Object.keys(res.next.profiles)).toEqual(['72'])
+	})
 })

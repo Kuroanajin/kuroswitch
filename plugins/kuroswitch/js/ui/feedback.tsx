@@ -56,7 +56,6 @@ const TOAST_EXIT_GRACE_MS = 280
 
 let activeToastVisible = false
 let toastClearTimer: ReturnType<typeof setTimeout> | null = null
-let lastKuroSwitchToastAt = 0
 const toastListeners = new Set<() => void>()
 
 function emitToastVisibility(): void {
@@ -138,6 +137,38 @@ export function useToastVisible(): boolean {
 	return visible
 }
 
+const MULTI_ASSET_ICONS: Record<string, string[]> = {
+	CircleCheckIcon: [
+		'CircleCheckIcon',
+		'CircleCheckIcon-secondary',
+		'CircleCheckIcon-primary',
+	],
+	CircleXIcon: [
+		'CircleErrorIcon',
+		'CircleErrorIcon-secondary',
+		'CircleErrorIcon-primary',
+	],
+	CircleErrorIcon: [
+		'CircleErrorIcon',
+		'CircleErrorIcon-secondary',
+		'CircleErrorIcon-primary',
+	],
+}
+
+function resolveToastIcon(iconName?: string) {
+	if (!iconName) return undefined
+	try {
+		const multi = MULTI_ASSET_ICONS[iconName]
+		if (multi) {
+			const [name, ...assets] = multi
+			return lookupGeneratedIconComponent(name, ...assets)
+		}
+		return lookupGeneratedIconComponent(iconName)
+	} catch {
+		return undefined
+	}
+}
+
 export function notify(
 	key: string,
 	text: string,
@@ -145,18 +176,13 @@ export function notify(
 	iconName?: string,
 ): void {
 	try {
-		const now = Date.now()
-		// Close any previous KuroSwitch toast before opening a new one so
-		// notifications never stack or overlap each other.
-		if (now - lastKuroSwitchToastAt < DEFAULT_TOAST_DURATION_MS + 300) {
-			try {
-				ToastActionCreators.close()
-			} catch {}
-		}
-		lastKuroSwitchToastAt = now
 		markToastVisible(DEFAULT_TOAST_DURATION_MS)
-		const icon = iconName ? lookupGeneratedIconComponent(iconName) : undefined
-		ToastActionCreators.open(key, { text, variant, icon })
+		const icon = resolveToastIcon(iconName)
+		ToastActionCreators.open(key, {
+			text,
+			variant,
+			...(icon ? { icon } : {}),
+		})
 	} catch (error) {
 		console.warn('[KuroSwitch] Toast failed:', formatSafeError(error))
 	}
