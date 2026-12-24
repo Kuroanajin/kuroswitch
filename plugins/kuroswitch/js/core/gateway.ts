@@ -1,5 +1,5 @@
-import { Stores } from '@valenced/discord/flux'
-import { lookupModule } from '@valenced/modules/finders'
+import { onFluxEventDispatched, Stores } from '@valenced/discord/flux'
+import { getModules, lookupModule } from '@valenced/modules/finders'
 import { withProps } from '@valenced/modules/finders/filters'
 import { reloadApp } from '@valenced/modules/native/app'
 import type { DiscordModules } from '@valenced/discord/types'
@@ -75,6 +75,48 @@ function getSwitchTokenModule(): TokenSwitchModule | undefined {
 	return cachedSwitchTokenMod
 }
 
+/**
+ * Resolves `switchAccountToken` immediately if already initialized, or waits
+ * for Discord to initialize it lazily (e.g. cold boot on the Auth screen).
+ */
+export function waitForSwitchTokenModule(
+	timeoutMs = 8000,
+): Promise<TokenSwitchModule | undefined> {
+	const existing = getSwitchTokenModule()
+	if (existing) return Promise.resolve(existing)
+
+	return new Promise(resolve => {
+		let settled = false
+		let unsub: (() => void) | undefined
+
+		const finish = (mod: TokenSwitchModule | undefined) => {
+			if (settled) return
+			settled = true
+			clearTimeout(timer)
+			try {
+				unsub?.()
+			} catch {}
+			if (mod) cachedSwitchTokenMod = mod
+			resolve(mod)
+		}
+
+		const timer = setTimeout(() => finish(getSwitchTokenModule()), timeoutMs)
+
+		try {
+			unsub = getModules(
+				withProps<TokenSwitchModule>('switchAccountToken'),
+				mod => {
+					if (mod && typeof mod.switchAccountToken === 'function') {
+						finish(mod)
+					}
+				},
+			)
+		} catch {
+			finish(undefined)
+		}
+	})
+}
+
 export function getUserStore():
 	| DiscordModules.Flux.Store<UserStoreShape>
 	| undefined {
@@ -99,9 +141,14 @@ export function getActiveToken(): string | undefined {
 	}
 }
 
-export async function switchToToken(token: string): Promise<boolean> {
+export async function switchToToken(
+	token: string,
+	waitForModule = false,
+): Promise<boolean> {
 	try {
-		const mod = getSwitchTokenModule()
+		const mod = waitForModule
+			? await waitForSwitchTokenModule()
+			: getSwitchTokenModule()
 		if (typeof mod?.switchAccountToken !== 'function') {
 			console.error('[KuroSwitch] switchAccountToken module unavailable')
 			return false
@@ -134,6 +181,43 @@ export function triggerCleanReload(): void {
 	}
 }
 
+/**
+ * Schedules a clean app reload after a token switch, waiting until Discord
+ * emits LOGIN_SUCCESS / CONNECTION_OPEN (plus a brief persistence buffer)
+ * or falling back after `maxWaitMs`.
+ */
+export function scheduleReloadAfterSwitch(maxWaitMs = 1500): void {
+	let fired = false
+	const unsubs: Array<() => void> = []
+
+	const runReload = () => {
+		if (fired) return
+		fired = true
+		clearTimeout(fallbackTimer)
+		for (const unsub of unsubs) {
+			try {
+				unsub()
+			} catch {}
+		}
+		setTimeout(() => triggerCleanReload(), 350)
+	}
+
+	const fallbackTimer = setTimeout(runReload, maxWaitMs)
+
+	try {
+		unsubs.push(
+			onFluxEventDispatched('LOGIN_SUCCESS', payload => {
+				runReload()
+				return payload
+			}),
+			onFluxEventDispatched('CONNECTION_OPEN', payload => {
+				runReload()
+				return payload
+			}),
+		)
+	} catch {}
+}
+
 export function resolveAvatarUrl(
 	id: string | undefined,
 	avatar: string | null | undefined,
@@ -161,7 +245,10 @@ export function resolveAvatarUrl(
 export async function verifyToken(
 	rawToken: string,
 ): Promise<TokenVerifyResult> {
-	const cleaned = rawToken.trim().replace(/^["']|["']$/g, '')
+	const cleaned = rawToken
+		.trim()
+		.replace(/^["'`]+|["'`]+$/g, '')
+		.trim()
 	if (!cleaned) {
 		return { status: 'invalid', message: 'Provide a non-empty token.' }
 	}

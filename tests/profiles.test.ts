@@ -177,5 +177,6 @@ describe('KuroSwitch profile state reducers', () => {
 		expect(DefaultConfig.holdProfileTabForKuroSwitch).toBe(true)
 		expect(DefaultConfig.pendingAutoCapture).toBe(false)
 		expect(DefaultConfig.pendingCaptureExcludeId).toBeNull()
+		expect(DefaultConfig.pendingAutoCaptureStartedAt).toBeNull()
 	})
 })

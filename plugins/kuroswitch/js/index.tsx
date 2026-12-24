@@ -49,13 +49,23 @@ export default plugin<{ jsonStorage: KuroSwitchConfig }>({
 
 		cleanup(
 			attachNotificationIsolation(jsonStorage),
-			attachAutoCapture(jsonStorage, pluginId, profile => {
-				notify(
-					'KUROSWITCH_AUTO_CAPTURED',
-					`Auto-added @${profile.username} to KuroSwitch!`,
-					'success',
-					'CircleCheckIcon',
-				)
+			attachAutoCapture(jsonStorage, pluginId, {
+				onCaptured: profile => {
+					notify(
+						'KUROSWITCH_AUTO_CAPTURED',
+						`Auto-added @${profile.username} to KuroSwitch!`,
+						'success',
+						'CircleCheckIcon',
+					)
+				},
+				onRestored: profile => {
+					notify(
+						'KUROSWITCH_AUTO_RESTORED',
+						`Cancelled sign-up — restored @${profile.username}.`,
+						'default',
+						'UserCircleIcon',
+					)
+				},
 			}),
 			attachYouBarShortcut(jsonStorage, {
 				onPress: openSwitcher,

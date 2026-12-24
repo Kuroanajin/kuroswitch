@@ -1,41 +1,51 @@
 import { onFluxEventDispatched } from '@valenced/discord/flux'
 import { getUserStore } from '../core/gateway'
-import { tryCompleteAutoCapture } from '../core/profiles'
+import {
+	handleStartupAutoCapture,
+	tryCompleteAutoCapture,
+} from '../core/profiles'
 import type { JsonStorage } from '@valenced/json-storage'
 import type { KuroSwitchConfig, Profile } from '../core/schema'
 
+export interface AutoCaptureCallbacks {
+	onCaptured: (profile: Profile) => void
+	onRestored: (profile: Profile) => void
+}
+
 /**
- * Watches Discord auth & UserStore transitions so that when the user finishes
- * signing up or logging in through Discord's official flow, KuroSwitch
- * automatically captures and saves the new profile.
+ * Watches Discord auth & UserStore transitions:
+ * - Auto-captures newly signed-up / logged-in accounts when armed.
+ * - On cold restart while still logged out, restores the previously active
+ *   profile automatically so closing Discord never leaves you logged out.
  */
 export function attachAutoCapture(
 	storage: JsonStorage<KuroSwitchConfig>,
 	pluginId: string,
-	onCaptured: (profile: Profile) => void,
+	callbacks: AutoCaptureCallbacks,
 ): () => void {
 	const teardowns: Array<() => void> = []
 	let pendingTimer: ReturnType<typeof setTimeout> | null = null
+	let startupTimer: ReturnType<typeof setTimeout> | null = null
 
-	const check = () => {
+	const checkLiveCapture = () => {
 		void tryCompleteAutoCapture(storage, pluginId).then(profile => {
 			if (profile) {
-				onCaptured(profile)
+				callbacks.onCaptured(profile)
 			}
 		})
 	}
 
-	const scheduleCheck = (delayMs = 250) => {
+	const scheduleLiveCheck = (delayMs = 250) => {
 		if (pendingTimer !== null) clearTimeout(pendingTimer)
 		pendingTimer = setTimeout(() => {
 			pendingTimer = null
-			check()
+			checkLiveCapture()
 		}, delayMs)
 	}
 
 	const userStore = getUserStore()
 	if (userStore?.addChangeListener) {
-		const onUserStoreChange = () => scheduleCheck(200)
+		const onUserStoreChange = () => scheduleLiveCheck(200)
 		try {
 			userStore.addChangeListener(onUserStoreChange)
 			teardowns.push(() => {
@@ -48,22 +58,36 @@ export function attachAutoCapture(
 
 	teardowns.push(
 		onFluxEventDispatched('CONNECTION_OPEN', payload => {
-			scheduleCheck(300)
+			scheduleLiveCheck(300)
 			return payload
 		}),
 		onFluxEventDispatched('LOGIN_SUCCESS', payload => {
-			scheduleCheck(400)
+			scheduleLiveCheck(400)
 			return payload
 		}),
 	)
 
-	// Re-check shortly after startup in case Discord reloaded right after signup.
-	scheduleCheck(800)
+	// Wait briefly on startup for Discord stores & JsonStorage to hydrate,
+	// then either capture a newly created account or restore the previous one.
+	startupTimer = setTimeout(() => {
+		startupTimer = null
+		void handleStartupAutoCapture(storage, pluginId).then(outcome => {
+			if (outcome.action === 'captured') {
+				callbacks.onCaptured(outcome.profile)
+			} else if (outcome.action === 'restored') {
+				callbacks.onRestored(outcome.profile)
+			}
+		})
+	}, 900)
 
 	return () => {
 		if (pendingTimer !== null) {
 			clearTimeout(pendingTimer)
 			pendingTimer = null
+		}
+		if (startupTimer !== null) {
+			clearTimeout(startupTimer)
+			startupTimer = null
 		}
 		for (const teardown of teardowns) {
 			try {

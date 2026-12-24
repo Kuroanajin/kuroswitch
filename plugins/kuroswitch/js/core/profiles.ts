@@ -4,9 +4,9 @@ import {
 	getActiveUser,
 	isLocalResetPlaceholder,
 	resetLocalSession,
+	scheduleReloadAfterSwitch,
 	signInWithPassword,
 	switchToToken,
-	triggerCleanReload,
 	verifyMfaChallenge,
 	verifyToken,
 } from './gateway'
@@ -45,6 +45,7 @@ type ConfigToggleKey = Exclude<
 	| 'lastActiveId'
 	| 'pendingAutoCapture'
 	| 'pendingCaptureExcludeId'
+	| 'pendingAutoCaptureStartedAt'
 >
 
 export function readConfig(
@@ -261,9 +262,7 @@ export async function activateProfile(
 
 	const switched = await switchToToken(profile.token)
 	if (switched && config.cleanReloadOnSwitch) {
-		setTimeout(() => {
-			triggerCleanReload()
-		}, 300)
+		scheduleReloadAfterSwitch()
 	}
 	return switched
 }
@@ -512,10 +511,22 @@ export async function resetActiveSession(): Promise<boolean> {
 
 let autoCaptureInFlight = false
 
+async function ensureConfigLoaded(
+	storage: JsonStorage<KuroSwitchConfig>,
+): Promise<KuroSwitchConfig> {
+	if (!storage.loaded) {
+		try {
+			const loaded = await storage.get()
+			return { ...DefaultConfig, ...loaded }
+		} catch {}
+	}
+	return readConfig(storage)
+}
+
 /**
- * Saves the current active profile (so it is never lost), arms auto-capture for
- * the next account signed in or registered, and opens Discord's official
- * Welcome / Register / Login flow.
+ * Saves the current active profile (aborting safely if it cannot be captured),
+ * arms auto-capture for the next account signed in or registered, and opens
+ * Discord's official Welcome / Register / Login flow.
  */
 export async function startNativeAuthAutoCapture(
 	storage: JsonStorage<KuroSwitchConfig>,
@@ -524,8 +535,26 @@ export async function startNativeAuthAutoCapture(
 	const currentUser = getActiveUser()
 	const currentToken = getActiveToken()
 
-	if (currentUser && currentToken && !isLocalResetPlaceholder(currentToken)) {
-		await captureActiveProfile(storage, pluginId)
+	if (currentUser) {
+		if (!currentToken || isLocalResetPlaceholder(currentToken)) {
+			const existing = readConfig(storage).profiles[currentUser.id]
+			if (!existing?.token) {
+				return {
+					success: false,
+					message:
+						'Could not read your current session token. Aborted so you are not logged out.',
+				}
+			}
+		} else {
+			const saved = await captureActiveProfile(storage, pluginId)
+			if (!saved.success) {
+				return {
+					success: false,
+					message:
+						'Could not back up your current session. Aborted so you are not logged out.',
+				}
+			}
+		}
 	}
 
 	const latest = readConfig(storage)
@@ -534,6 +563,7 @@ export async function startNativeAuthAutoCapture(
 			...latest,
 			pendingAutoCapture: true,
 			pendingCaptureExcludeId: currentUser?.id ?? null,
+			pendingAutoCaptureStartedAt: Date.now(),
 		},
 		true,
 	)
@@ -550,15 +580,19 @@ export async function startNativeAuthAutoCapture(
 	return {
 		success: true,
 		message:
-			'Current account saved. Complete sign-up or login in Discord and KuroSwitch will add it automatically.',
+			'Current account saved. Finish Sign Up or Login in Discord, or reopen Discord to return automatically.',
 	}
 }
 
 export async function cancelAutoCapture(
 	storage: JsonStorage<KuroSwitchConfig>,
 ): Promise<void> {
-	const current = readConfig(storage)
-	if (!current.pendingAutoCapture && current.pendingCaptureExcludeId === null) {
+	const current = await ensureConfigLoaded(storage)
+	if (
+		!current.pendingAutoCapture &&
+		current.pendingCaptureExcludeId === null &&
+		current.pendingAutoCaptureStartedAt === null
+	) {
 		return
 	}
 	await storage.set(
@@ -566,6 +600,7 @@ export async function cancelAutoCapture(
 			...current,
 			pendingAutoCapture: false,
 			pendingCaptureExcludeId: null,
+			pendingAutoCaptureStartedAt: null,
 		},
 		true,
 	)
@@ -580,7 +615,7 @@ export async function tryCompleteAutoCapture(
 	pluginId: string,
 ): Promise<Profile | null> {
 	if (autoCaptureInFlight) return null
-	const config = readConfig(storage)
+	const config = await ensureConfigLoaded(storage)
 	if (!config.pendingAutoCapture) return null
 
 	const activeUser = getActiveUser()
@@ -601,6 +636,63 @@ export async function tryCompleteAutoCapture(
 		const res = await captureActiveProfile(storage, pluginId)
 		await cancelAutoCapture(storage)
 		return res.success && res.profile ? res.profile : null
+	} finally {
+		autoCaptureInFlight = false
+	}
+}
+
+export type StartupAutoCaptureOutcome =
+	| { action: 'none' }
+	| { action: 'captured'; profile: Profile }
+	| { action: 'restored'; profile: Profile }
+
+/**
+ * Runs on app startup:
+ * - If the user finished signing up / logging in and Discord restarted into the
+ *   new account, auto-captures and saves it.
+ * - If the user closed and reopened Discord without finishing (still logged out
+ *   on the Login screen), automatically restores their previously active profile
+ *   so they are never left stuck logged out.
+ */
+export async function handleStartupAutoCapture(
+	storage: JsonStorage<KuroSwitchConfig>,
+	pluginId: string,
+): Promise<StartupAutoCaptureOutcome> {
+	if (autoCaptureInFlight) return { action: 'none' }
+	const config = await ensureConfigLoaded(storage)
+	if (!config.pendingAutoCapture) return { action: 'none' }
+
+	// First check if a new account finished authenticating.
+	const captured = await tryCompleteAutoCapture(storage, pluginId)
+	if (captured) {
+		return { action: 'captured', profile: captured }
+	}
+
+	const activeUser = getActiveUser()
+	const token = getActiveToken()
+	const stillLoggedOut = !activeUser?.id || isLocalResetPlaceholder(token)
+
+	// Avoid interrupting an immediate in-flight transition (< 1.5s old).
+	const startedAt = config.pendingAutoCaptureStartedAt ?? 0
+	if (!stillLoggedOut || Date.now() - startedAt < 1500) {
+		return { action: 'none' }
+	}
+
+	const previousId = config.pendingCaptureExcludeId
+	const previousProfile = previousId ? config.profiles[previousId] : undefined
+	if (!previousProfile?.token) {
+		await cancelAutoCapture(storage)
+		return { action: 'none' }
+	}
+
+	autoCaptureInFlight = true
+	try {
+		const restored = await switchToToken(previousProfile.token, true)
+		await cancelAutoCapture(storage)
+		if (restored) {
+			return { action: 'restored', profile: previousProfile }
+		}
+		return { action: 'none' }
 	} finally {
 		autoCaptureInFlight = false
 	}

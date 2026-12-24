@@ -7,7 +7,7 @@ import {
 } from '@valenced/modules/finders/filters'
 import { instead } from '@valenced/patcher'
 import { useReRender } from '@valenced/utils/react'
-import { useEffect } from 'react'
+import { Fragment, isValidElement, useEffect } from 'react'
 import { readConfig } from '../core/profiles'
 import type { JsonStorage } from '@valenced/json-storage'
 import type { Filter, FilterGenerator } from '@valenced/modules/finders/filters'
@@ -35,8 +35,8 @@ export function refreshYouBar(): void {
 
 type IconButtonProps = ComponentProps<typeof IconButton>
 
-type YouBarButtonElement = ReactElement<
-	{ children?: ReactElement<IconButtonProps> },
+type YouBarContainerElement = ReactElement<
+	{ children?: ReactNode },
 	ComponentType<{ children?: ReactNode }>
 >
 
@@ -61,6 +61,42 @@ function resolveShortcutIcon(): number | undefined {
 		getAssetIdByName('UserCircleIcon') ??
 		getAssetIdByName('UserIcon')
 	)
+}
+
+/**
+ * Safely locates the first concrete YouBar button container and its inner
+ * IconButton props, even if another plugin (e.g. YouBar+) wrapped the output
+ * in a React Fragment or array.
+ */
+function inspectYouBarElement(node: unknown): {
+	Container: ComponentType<{ children?: ReactNode }>
+	buttonProps: Partial<IconButtonProps>
+} | null {
+	if (!isValidElement<{ children?: ReactNode }>(node)) return null
+
+	if (node.type === Fragment) {
+		const children = node.props?.children
+		if (Array.isArray(children)) {
+			for (let i = children.length - 1; i >= 0; i--) {
+				const found = inspectYouBarElement(children[i])
+				if (found) return found
+			}
+			return null
+		}
+		return inspectYouBarElement(children)
+	}
+
+	if (typeof node.type === 'string') return null
+
+	const inner = node.props?.children
+	const innerProps = isValidElement<Partial<IconButtonProps>>(inner)
+		? inner.props
+		: {}
+
+	return {
+		Container: (node as YouBarContainerElement).type,
+		buttonProps: innerProps ?? {},
+	}
 }
 
 export function attachYouBarShortcut(
@@ -90,24 +126,24 @@ export function attachYouBarShortcut(
 			}
 		}, [rerender])
 
-		const res = orig(...args) as YouBarButtonElement
-		if (!res?.props?.children) return res
-
+		const res = orig(...args)
 		if (!readConfig(storage).youBarShortcut) return res
+
+		const inspected = inspectYouBarElement(res)
+		if (!inspected) return res
 
 		const icon = resolveShortcutIcon()
 		if (icon == null) return res
 
-		const Container = res.type
-		const origProps = res.props.children.props
+		const { Container, buttonProps } = inspected
 
 		return (
 			<>
 				<Container key="kuroswitch-youbar-shortcut">
 					<IconButton
 						accessibilityLabel="KuroSwitch"
-						variant={origProps.variant ?? 'tertiary'}
-						size={origProps.size ?? 'sm'}
+						variant={buttonProps.variant ?? 'tertiary'}
+						size={buttonProps.size ?? 'sm'}
 						icon={icon}
 						onPress={handlers.onPress}
 						onLongPress={handlers.onLongPress}

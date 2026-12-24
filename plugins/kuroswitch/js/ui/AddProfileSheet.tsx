@@ -179,27 +179,35 @@ function AddProfileSheetContent({
 	}
 
 	const handleNativeSignUpOrLogin = () => {
+		const returnHint = activeUser
+			? `If you close and reopen Discord without finishing, KuroSwitch will automatically log you back into @${activeUser.username}.`
+			: 'If you close and reopen Discord without finishing, KuroSwitch will restore your previous account automatically.'
+
 		confirmDialog({
 			key: 'kuroswitch-native-signup-add',
 			title: 'Sign Up / Native Login + Auto-Add',
-			message:
-				'KuroSwitch will save your current account first, then open Discord’s official Register / Login screen. As soon as you finish signing up or logging in, the new account will be added automatically.',
+			message: `KuroSwitch will save your current account first, then open Discord’s official Register / Login screen and auto-add the new account when you finish.\n\n${returnHint}`,
 			confirmLabel: 'Continue',
 			onConfirm: async () => {
 				setBusy(true)
 				setError(null)
+				ActionSheetActionCreators.hideAllActionSheets()
 				const res = await startNativeAuthAutoCapture(storage, pluginId)
 				setBusy(false)
 				if (res.success) {
-					ActionSheetActionCreators.hideAllActionSheets()
 					notify(
 						'KUROSWITCH_ARMED_CAPTURE',
-						'Current account saved — finish Sign Up or Login to auto-add.',
+						'Current account saved — finish Sign Up/Login or reopen Discord to return.',
 						'default',
 						'UserPlusIcon',
 					)
 				} else {
-					setError(res.message)
+					notify(
+						'KUROSWITCH_CAPTURE_ABORT',
+						res.message,
+						'critical',
+						'CircleXIcon',
+					)
 				}
 			},
 		})

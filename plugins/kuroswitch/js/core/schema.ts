@@ -26,6 +26,8 @@ export interface KuroSwitchConfig {
 	pendingAutoCapture: boolean
 	/** User ID that was active when auto-capture started, so it isn't re-captured before logout completes. */
 	pendingCaptureExcludeId: string | null
+	/** Epoch ms when native auth auto-capture was armed, used to detect cancelled restarts. */
+	pendingAutoCaptureStartedAt: number | null
 	youBarShortcut: boolean
 	holdProfileTabForKuroSwitch: boolean
 	rememberLastProfile: boolean
@@ -43,6 +45,7 @@ export const DefaultConfig: KuroSwitchConfig = {
 	lastActiveId: null,
 	pendingAutoCapture: false,
 	pendingCaptureExcludeId: null,
+	pendingAutoCaptureStartedAt: null,
 	youBarShortcut: true,
 	holdProfileTabForKuroSwitch: true,
 	rememberLastProfile: true,

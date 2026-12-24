@@ -11,7 +11,7 @@ KuroSwitch manages your saved Discord profiles independently without touching Di
 - **YouBar Shortcut & Quick Flip**: Tap the YouBar icon to open KuroSwitch, or **long-press** it to flip directly back to your previous profile.
 - **Profile Tab Trigger**: Long-press the bottom You/Profile tab to open KuroSwitch (toggleable in Settings).
 - **Flexible Sign-In & Sign-Up**:
-  - **Sign Up / Native Login + Auto-Add**: Saves your current account first, opens Discord's official Register / Login screen (handling CAPTCHAs and registration natively), and automatically captures and adds the newly signed-in account.
+  - **Sign Up / Native Login + Auto-Add**: Saves your current account first, opens Discord's official Register / Login screen (handling CAPTCHAs and registration natively), and automatically adds the new account when you finish — or automatically restores your previous account if you close and reopen Discord without completing sign-up.
   - **Capture / Refresh Active Session** in one tap (updates existing profiles without losing custom tags or order).
   - **Email & Password Sign-In** with full **2FA** support (Authenticator TOTP, SMS verification with send button, and 8-character Backup Codes).
   - **Direct Token Input** supporting both user and bot tokens (with one-tap clipboard paste).
