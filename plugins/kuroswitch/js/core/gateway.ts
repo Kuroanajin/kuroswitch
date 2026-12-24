@@ -2,9 +2,11 @@ import { onFluxEventDispatched, Stores } from '@valenced/discord/flux'
 import { getModules, lookupModule } from '@valenced/modules/finders'
 import { withProps } from '@valenced/modules/finders/filters'
 import { reloadApp } from '@valenced/modules/native/app'
+import { formatSafeError } from './security'
 import type { DiscordModules } from '@valenced/discord/types'
 
 const API_BASE = 'https://discord.com/api/v9'
+const VERIFY_TIMEOUT_MS = 12_000
 const LOCAL_RESET_PLACEHOLDER =
 	'MTAwMDAwMDAwMDAwMDAwMDAw.KS0000.kuroswitch_local_session_reset'
 
@@ -150,7 +152,10 @@ export async function switchToToken(
 		await mod.switchAccountToken(token)
 		return true
 	} catch (error) {
-		console.error('[KuroSwitch] switchAccountToken failed:', error)
+		console.error(
+			'[KuroSwitch] switchAccountToken failed:',
+			formatSafeError(error),
+		)
 		return false
 	}
 }
@@ -171,32 +176,62 @@ export function triggerCleanReload(): void {
 	try {
 		reloadApp()
 	} catch (error) {
-		console.error('[KuroSwitch] reloadApp failed:', error)
+		console.error('[KuroSwitch] reloadApp failed:', formatSafeError(error))
+	}
+}
+
+let cancelPendingReload: (() => void) | null = null
+
+export function cancelScheduledReload(): void {
+	if (cancelPendingReload) {
+		cancelPendingReload()
+		cancelPendingReload = null
 	}
 }
 
 /**
  * Schedules a clean app reload after a token switch, waiting until Discord
  * emits LOGIN_SUCCESS / CONNECTION_OPEN (plus a brief persistence buffer)
- * or falling back after `maxWaitMs`.
+ * or falling back after `maxWaitMs`. Cancels any previous pending reload.
  */
 export function scheduleReloadAfterSwitch(maxWaitMs = 1500): void {
-	let fired = false
-	const unsubs: Array<() => void> = []
+	cancelScheduledReload()
 
-	const runReload = () => {
-		if (fired) return
-		fired = true
+	let settled = false
+	const unsubs: Array<() => void> = []
+	let reloadDelayTimer: ReturnType<typeof setTimeout> | null = null
+
+	const cleanupListeners = () => {
 		clearTimeout(fallbackTimer)
-		for (const unsub of unsubs) {
+		for (const unsub of unsubs.splice(0)) {
 			try {
 				unsub()
 			} catch {}
 		}
-		setTimeout(() => triggerCleanReload(), 350)
+	}
+
+	const abort = () => {
+		settled = true
+		cleanupListeners()
+		if (reloadDelayTimer !== null) {
+			clearTimeout(reloadDelayTimer)
+			reloadDelayTimer = null
+		}
+	}
+
+	const runReload = () => {
+		if (settled) return
+		settled = true
+		cleanupListeners()
+		reloadDelayTimer = setTimeout(() => {
+			reloadDelayTimer = null
+			cancelPendingReload = null
+			triggerCleanReload()
+		}, 350)
 	}
 
 	const fallbackTimer = setTimeout(runReload, maxWaitMs)
+	cancelPendingReload = abort
 
 	try {
 		unsubs.push(
@@ -236,8 +271,26 @@ export function resolveAvatarUrl(
 	return 'https://cdn.discordapp.com/embed/avatars/0.png'
 }
 
+async function fetchWithTimeout(
+	url: string,
+	init: RequestInit,
+	timeoutMs = VERIFY_TIMEOUT_MS,
+): Promise<Response> {
+	if (typeof AbortController !== 'function') {
+		return fetch(url, init)
+	}
+	const controller = new AbortController()
+	const timer = setTimeout(() => controller.abort(), timeoutMs)
+	try {
+		return await fetch(url, { ...init, signal: controller.signal })
+	} finally {
+		clearTimeout(timer)
+	}
+}
+
 export async function verifyToken(
 	rawToken: string,
+	options?: { allowBotFallback?: boolean },
 ): Promise<TokenVerifyResult> {
 	const cleaned = rawToken
 		.trim()
@@ -247,19 +300,20 @@ export async function verifyToken(
 		return { status: 'invalid', message: 'Provide a non-empty token.' }
 	}
 
+	const allowBotFallback = options?.allowBotFallback ?? true
 	let isBot = cleaned.startsWith('Bot ')
 	let authHeader = cleaned
 
 	try {
-		let res = await fetch(`${API_BASE}/users/@me`, {
+		let res = await fetchWithTimeout(`${API_BASE}/users/@me`, {
 			headers: {
 				Authorization: authHeader,
 				'Content-Type': 'application/json',
 			},
 		})
 
-		if (res.status === 401 && !isBot) {
-			const botAttempt = await fetch(`${API_BASE}/users/@me`, {
+		if (res.status === 401 && !isBot && allowBotFallback) {
+			const botAttempt = await fetchWithTimeout(`${API_BASE}/users/@me`, {
 				headers: {
 					Authorization: `Bot ${cleaned}`,
 					'Content-Type': 'application/json',
@@ -325,9 +379,14 @@ export async function verifyToken(
 			},
 		}
 	} catch (error) {
+		const isAbort =
+			error instanceof Error &&
+			(error.name === 'AbortError' || error.message.includes('abort'))
 		return {
 			status: 'error',
-			message: `Network error: ${error instanceof Error ? error.message : String(error)}`,
+			message: isAbort
+				? 'Request timed out. Check your connection and try again.'
+				: `Network error: ${formatSafeError(error)}`,
 		}
 	}
 }

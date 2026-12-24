@@ -14,18 +14,25 @@ KuroSwitch manages your saved Discord profiles independently without touching Di
   - **Sign In / Sign Up**: Saves your current account first, opens Discord's official Login / Register screen (handling 2FA, passkeys, CAPTCHAs, and new account sign-up natively), and shows a compact floating **`← Back to @username`** pill in the top-right corner (which automatically hides while toasts are shown) so you can cancel in one tap, with automatic restore on restart as backup. Once done, the new account is saved automatically.
   - **Save / Update Active Account** in one tap right from the top card.
   - **Use Token** supporting both user and bot tokens (with one-tap clipboard paste).
+- **Anti-Logout Guards & Auto-Sync**:
+  - **Unsaved Session Guard**: Prompts to **Save & Switch** if your active account isn't saved in KuroSwitch yet.
+  - **Expired Token Guard**: Warns before switching into an expired profile, offering 1-tap **Sign In to Refresh** or **Replace Token**.
+  - **Silent Auto-Sync**: Automatically refreshes saved active account tokens, usernames, and avatars in the background.
 - **Profile Organization & Health**:
-  - Custom tags/labels (e.g., `Main`, `Gaming`, `Dev`) and manual ordering (**Move Up**, **Move Down**, **Pin to Top**).
-  - Instant search/filtering in both the Quick Switcher (4+ profiles) and Settings (5+ profiles).
-  - Single and batched bulk **Token Health Checks** with HTTP `429` rate-limit handling that also refresh usernames and avatars.
-- **Session Hygiene & Storage**:
+  - Colored custom tags (`slate`, `blurple`, `green`, `amber`, `crimson`, `violet`, `cyan`), private notes (included in encrypted backups), and quick sorting (**Manual**, **Recent**, **A–Z**) with relative last-used timestamps.
+  - Direct switching from both the Quick Switcher and Settings, plus instant search across usernames, tags, and private notes.
+  - Single and batched bulk **Token Health Checks** with HTTP `429` rate-limit handling, plus **Sign In to Refresh** and 1-tap **Copy User ID**.
+- **Session Hygiene, PIN Lock & Privacy Under the Hood**:
+  - **Optional Local PIN Lock**: Salted PBKDF2-SHA256 local PIN with a 5-minute unlocked window, automatic re-lock whenever Discord goes to the background, instant **Lock Now**, and a **Locked Vault** shield in Settings that hides your saved accounts and private notes until unlocked.
+  - **Auto-Clear Clipboard**: Automatically wipes copied raw tokens after 30s and copied backup payloads after 60s (only if the clipboard still holds the same copied value).
+  - **Cryptographic Hygiene & Redacted Logs**: Zeroes intermediate key/HMAC/PIN byte buffers after derivation and redacts token-shaped substrings from error logs.
   - **Clean Reload on Switch**: Reloads the app after switching (`reloadApp()`) to flush in-memory caches, drafts, and UI state from the previous session.
   - **Notification Isolation**: Filters in-app Flux `NOTIFICATION_CREATE` events targeted at non-active accounts.
-  - **Local Disk Mirror**: Serialized write-queued mirror to `${pluginStorageDirFor(id)}/kuroswitch.vault.json` that automatically reconciles on startup.
-  - **Opt-In Raw Token Access**: Copying raw tokens and exporting plaintext JSON are locked behind an explicit toggle (disabled by default).
-- **Authenticated Encrypted Backups**:
+  - **Local Disk Mirror & Wipe All Data**: Serialized write-queued mirror to `${pluginStorageDirFor(id)}/kuroswitch.vault.json` plus a single-action **Wipe All Data** reset and floating return pill support on **Reset Session**.
+  - **Opt-In Raw Token Access**: Copying raw tokens and exporting plaintext JSON are locked behind an explicit toggle (disabled by default) and protected by PIN if enabled.
+- **Authenticated Encrypted Backups (File & Clipboard)**:
   - Pure-JS, Hermes-safe **PBKDF2-HMAC-SHA256** (10,000 iterations, precomputed SHA-256 midstates, async-chunked so the UI never freezes) + **HMAC-SHA256 CTR** Encrypt-then-MAC.
-  - Supports restoring encrypted/plain KuroSwitch backups as well as generic JSON account lists, with optional duplicate overwrite.
+  - Export directly to a local encrypted file (`kuroswitch.backup.json`) without touching the clipboard, or copy/paste JSON with optional duplicate overwrite.
 - **Native Themed UI**: Built with Valenced `<Page>` and Discord's `<Design>` components, live-subscribed to `UserStore` so it adapts to Light, Dark, AMOLED, and custom themes.
 
 ---

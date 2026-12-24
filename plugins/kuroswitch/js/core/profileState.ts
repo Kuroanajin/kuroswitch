@@ -1,4 +1,11 @@
-import type { BackupFormat, KuroSwitchConfig, Profile } from './schema'
+import { TAG_COLORS } from './schema'
+import type {
+	BackupFormat,
+	KuroSwitchConfig,
+	Profile,
+	ProfileSortMode,
+	TagColorKey,
+} from './schema'
 
 export interface RawImportedRecord {
 	id?: string
@@ -8,9 +15,19 @@ export interface RawImportedRecord {
 	displayName?: string
 	token?: string
 	addedAt?: number
+	lastUsedAt?: number
 	isBot?: boolean
 	label?: string
+	labelColor?: string
+	memo?: string
 	note?: string
+}
+
+export function normalizeTagColor(
+	color: string | undefined,
+): TagColorKey | undefined {
+	if (!color) return undefined
+	return color in TAG_COLORS ? (color as TagColorKey) : undefined
 }
 
 export function formatProfileName(
@@ -25,6 +42,50 @@ export function formatProfileName(
 		return `@${profile.username}${disc}`
 	}
 	return profile.displayName || profile.username
+}
+
+export function formatRelativeTime(
+	epochMs: number | undefined,
+	now = Date.now(),
+): string | null {
+	if (!epochMs || !Number.isFinite(epochMs)) return null
+	const diffSec = Math.max(0, Math.floor((now - epochMs) / 1000))
+	if (diffSec < 60) return 'just now'
+	const diffMin = Math.floor(diffSec / 60)
+	if (diffMin < 60) return `${diffMin}m ago`
+	const diffHour = Math.floor(diffMin / 60)
+	if (diffHour < 24) return `${diffHour}h ago`
+	const diffDay = Math.floor(diffHour / 24)
+	if (diffDay < 14) return `${diffDay}d ago`
+	const diffWeek = Math.floor(diffDay / 7)
+	if (diffWeek < 8) return `${diffWeek}w ago`
+	const diffMonth = Math.floor(diffDay / 30)
+	return `${diffMonth}mo ago`
+}
+
+export function sortProfileList(
+	profiles: Profile[],
+	sortMode: ProfileSortMode,
+	preferUsername: boolean,
+): Profile[] {
+	if (sortMode === 'manual') return profiles
+	const copy = [...profiles]
+	if (sortMode === 'recent') {
+		copy.sort((a, b) => {
+			const aTime = a.lastUsedAt ?? a.updatedAt ?? a.addedAt ?? 0
+			const bTime = b.lastUsedAt ?? b.updatedAt ?? b.addedAt ?? 0
+			return bTime - aTime
+		})
+		return copy
+	}
+	copy.sort((a, b) =>
+		formatProfileName(a, preferUsername).localeCompare(
+			formatProfileName(b, preferUsername),
+			undefined,
+			{ sensitivity: 'base' },
+		),
+	)
+	return copy
 }
 
 export function mergeProfileRecord(
@@ -43,8 +104,17 @@ export function mergeProfileRecord(
 		token: incoming.token,
 		addedAt: existing?.addedAt || now,
 		updatedAt: now,
+		lastUsedAt:
+			incoming.lastUsedAt !== undefined
+				? incoming.lastUsedAt
+				: existing?.lastUsedAt,
 		isBot: incoming.isBot ?? existing?.isBot,
 		label: incoming.label !== undefined ? incoming.label : existing?.label,
+		labelColor:
+			incoming.labelColor !== undefined
+				? incoming.labelColor
+				: existing?.labelColor,
+		memo: incoming.memo !== undefined ? incoming.memo : existing?.memo,
 		health: incoming.health ?? 'valid',
 		checkedAt: incoming.checkedAt ?? now,
 	}
@@ -82,6 +152,10 @@ export function removeProfileFromConfig(
 		order: current.order.filter(id => id !== profileId),
 		lastActiveId:
 			current.lastActiveId === profileId ? null : current.lastActiveId,
+		pendingReturnProfileId:
+			current.pendingReturnProfileId === profileId
+				? null
+				: current.pendingReturnProfileId,
 	}
 }
 
@@ -186,6 +260,12 @@ export function applyImportedRecords(
 		}
 
 		const importedLabel = item.label ?? item.note
+		const importedColor = normalizeTagColor(item.labelColor)
+		const importedMemo =
+			typeof item.memo === 'string' && item.memo.trim()
+				? item.memo.trim()
+				: undefined
+
 		nextProfiles[item.id] = {
 			id: item.id,
 			username: item.username,
@@ -195,8 +275,11 @@ export function applyImportedRecords(
 			token,
 			addedAt: existing?.addedAt ?? item.addedAt ?? now,
 			updatedAt: now,
+			lastUsedAt: item.lastUsedAt ?? existing?.lastUsedAt,
 			isBot: item.isBot,
 			label: importedLabel ?? existing?.label,
+			labelColor: importedColor ?? existing?.labelColor,
+			memo: importedMemo ?? existing?.memo,
 			health: 'unknown',
 		}
 

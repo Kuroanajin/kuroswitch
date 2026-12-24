@@ -39,14 +39,15 @@ export function FloatingReturnPill({
 	if (toastVisible) return null
 
 	const config = readConfig(storage)
-	if (!config.pendingAutoCapture) return null
+	const previousId =
+		config.pendingCaptureExcludeId ?? config.pendingReturnProfileId
+	if (!config.pendingAutoCapture && !previousId) return null
 
 	const activeUser = getActiveUser()
 	const activeToken = getActiveToken()
 	const isLoggedOut = !activeUser?.id || isLocalResetPlaceholder(activeToken)
 	if (!isLoggedOut) return null
 
-	const previousId = config.pendingCaptureExcludeId
 	const previous = previousId ? config.profiles[previousId] : undefined
 	if (!previous?.token) return null
 

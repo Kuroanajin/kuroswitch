@@ -7,13 +7,20 @@ import {
 	decryptVaultAsync,
 	encryptVault,
 	encryptVaultAsync,
+	hashPinAsync,
 	hmacSha256,
 	pbkdf2Sha256,
 	pbkdf2Sha256Async,
 	sha256,
 	utf8Decode,
 	utf8Encode,
+	verifyPinAsync,
 } from '../plugins/kuroswitch/js/core/cipher'
+import {
+	formatSafeError,
+	redactSensitiveText,
+	zeroBytes,
+} from '../plugins/kuroswitch/js/core/security'
 
 function toHex(bytes: Uint8Array): string {
 	return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')
@@ -113,5 +120,40 @@ describe('KuroSwitch cipher (midstate-accelerated & Hermes-safe)', () => {
 				'Incorrect password or corrupted backup',
 			)
 		}
+	})
+
+	it('hashes and verifies local PIN codes with random salts and constant-time checks', async () => {
+		const digestA = await hashPinAsync('2580', 1500)
+		const digestB = await hashPinAsync('2580', 1500)
+
+		expect(digestA).not.toBe(digestB)
+		expect(await verifyPinAsync('2580', digestA)).toBe(true)
+		expect(await verifyPinAsync(' 2580 ', digestA)).toBe(true)
+		expect(await verifyPinAsync('0000', digestA)).toBe(false)
+		expect(await verifyPinAsync('2580', 'invalid-digest')).toBe(false)
+	})
+
+	it('zeroes typed-array buffers and redacts Discord tokens from log/error strings', () => {
+		const buf = new Uint8Array([1, 2, 3, 4])
+		const words = new Uint32Array([0xdeadbeef, 0xcafebabe])
+		zeroBytes(buf, words)
+		expect(Array.from(buf)).toEqual([0, 0, 0, 0])
+		expect(Array.from(words)).toEqual([0, 0])
+
+		const fakeUserToken =
+			'MTAwMDAwMDAwMDAwMDAwMDAw.G12345.abcdefghijklmnopqrstuvwxyz0123456789'
+		const fakeBotToken = `Bot ${fakeUserToken}`
+		expect(redactSensitiveText(`Auth failed for ${fakeUserToken}!`)).toBe(
+			'Auth failed for [REDACTED]!',
+		)
+		expect(redactSensitiveText(`Header=${fakeBotToken}`)).toBe(
+			'Header=[REDACTED]',
+		)
+		expect(formatSafeError(new Error(`Rejected ${fakeUserToken}`))).toBe(
+			'Rejected [REDACTED]',
+		)
+		expect(redactSensitiveText('Normal message v1.2.1')).toBe(
+			'Normal message v1.2.1',
+		)
 	})
 })

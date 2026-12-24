@@ -6,11 +6,11 @@ import { useEffect, useMemo, useState } from 'react'
 import { ScrollView, View } from 'react-native'
 import { getActiveUser } from '../core/gateway'
 import {
-	activateProfile,
 	captureActiveProfile,
 	formatProfileName,
 	listProfiles,
 	readConfig,
+	setConfigFlag,
 } from '../core/profiles'
 import { useDiscordStores } from '../hooks/useDiscordStores'
 import { openAddProfileSheet } from './AddProfileSheet'
@@ -20,8 +20,10 @@ import {
 	ProfileAvatar,
 	ProfileHeadline,
 	SheetCloseButton,
+	SortModeBar,
 } from './ProfileBadge'
 import { openProfileEditorSheet } from './ProfileEditorSheet'
+import { runSwitchFlow } from './switchFlow'
 import type { JsonStorage } from '@valenced/json-storage'
 import type { KuroSwitchConfig, Profile } from '../core/schema'
 
@@ -71,7 +73,8 @@ function SwitcherSheetContent({ storage, pluginId }: SwitcherSheetProps) {
 			p =>
 				p.username.toLowerCase().includes(term) ||
 				p.displayName.toLowerCase().includes(term) ||
-				(p.label?.toLowerCase().includes(term) ?? false),
+				(p.label?.toLowerCase().includes(term) ?? false) ||
+				(p.memo?.toLowerCase().includes(term) ?? false),
 		)
 	}, [profiles, query])
 
@@ -79,21 +82,14 @@ function SwitcherSheetContent({ storage, pluginId }: SwitcherSheetProps) {
 		ActionSheetActionCreators.hideActionSheet(SHEET_KEY)
 	}
 
-	const handleSelect = async (profile: Profile) => {
+	const handleSelect = (profile: Profile) => {
 		if (profile.id === activeId || switchingId) return
-		setSwitchingId(profile.id)
-		const ok = await activateProfile(storage, profile)
-		setSwitchingId(null)
-		if (ok) {
-			ActionSheetActionCreators.hideAllActionSheets()
-		} else {
-			notify(
-				'KUROSWITCH_SWITCH_FAIL',
-				`Could not switch to @${profile.username}. Try refreshing its token.`,
-				'critical',
-				'CircleXIcon',
-			)
-		}
+		runSwitchFlow({
+			storage,
+			pluginId,
+			target: profile,
+			onBusyChange: busy => setSwitchingId(busy ? profile.id : null),
+		})
 	}
 
 	const handleCapture = async () => {
@@ -136,10 +132,19 @@ function SwitcherSheetContent({ storage, pluginId }: SwitcherSheetProps) {
 						<SearchInput
 							value={query}
 							onChange={setQuery}
-							placeholder="Filter by username or tag..."
+							placeholder="Filter by username, tag, or note..."
 							size="md"
 							isClearable
 							onClear={() => setQuery('')}
+						/>
+					)}
+
+					{profiles.length >= 2 && (
+						<SortModeBar
+							value={config.sortMode}
+							onChange={next => {
+								void setConfigFlag(storage, pluginId, 'sortMode', next)
+							}}
 						/>
 					)}
 

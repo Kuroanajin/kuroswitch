@@ -1,8 +1,10 @@
 import { getAssetIdByName } from '@valenced/assets'
 import { Design } from '@valenced/discord/design'
-import { Image, View } from 'react-native'
+import { Image, Pressable, View } from 'react-native'
 import { resolveAvatarUrl } from '../core/gateway'
-import type { Profile, ProfileHealth } from '../core/schema'
+import { formatRelativeTime } from '../core/profileState'
+import { TAG_COLORS } from '../core/schema'
+import type { Profile, ProfileHealth, ProfileSortMode } from '../core/schema'
 
 const { IconButton, Text } = Design
 
@@ -139,8 +141,13 @@ export function ProfileHeadline({
 	profile,
 }: {
 	title: string
-	profile: Pick<Profile, 'isBot' | 'label' | 'health'>
+	profile: Pick<Profile, 'isBot' | 'label' | 'labelColor' | 'health'>
 }) {
+	const tagBg =
+		profile.labelColor && profile.labelColor in TAG_COLORS
+			? TAG_COLORS[profile.labelColor]
+			: TAG_COLORS.slate
+
 	return (
 		<View
 			style={{
@@ -155,7 +162,7 @@ export function ProfileHeadline({
 			</Text>
 			{profile.isBot && <TagPill text="BOT" backgroundColor="#5865F2" />}
 			{profile.label ? (
-				<TagPill text={profile.label} backgroundColor="#4E5058" />
+				<TagPill text={profile.label} backgroundColor={tagBg} />
 			) : null}
 			{profile.health === 'invalid' && (
 				<TagPill text="EXPIRED" backgroundColor="#DA373C" />
@@ -168,14 +175,74 @@ export function describeProfile(profile: Profile, isActive: boolean): string {
 	const segments: string[] = []
 	if (isActive) {
 		segments.push('Active')
-	} else if (profile.health === 'valid') {
-		segments.push('Verified')
 	} else if (profile.health === 'invalid') {
 		segments.push('Token expired')
 	} else if (profile.health === 'error') {
 		segments.push('Check failed')
+	} else if (profile.health === 'valid') {
+		segments.push('Verified')
+	}
+
+	if (!isActive) {
+		const ago = formatRelativeTime(profile.lastUsedAt)
+		if (ago) segments.push(ago)
 	}
 
 	segments.push(`@${profile.username}`)
 	return segments.join(' • ')
+}
+
+const SORT_OPTIONS: Array<{ value: ProfileSortMode; label: string }> = [
+	{ value: 'manual', label: 'Manual' },
+	{ value: 'recent', label: 'Recent' },
+	{ value: 'alpha', label: 'A–Z' },
+]
+
+export function SortModeBar({
+	value,
+	onChange,
+}: {
+	value: ProfileSortMode
+	onChange: (next: ProfileSortMode) => void
+}) {
+	return (
+		<View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+			<Text
+				variant="body-xs/semibold"
+				color="text-muted"
+				style={{ marginRight: 2 }}
+			>
+				Sort:
+			</Text>
+			{SORT_OPTIONS.map(option => {
+				const selected = value === option.value
+				return (
+					<Pressable
+						key={option.value}
+						accessibilityRole="button"
+						accessibilityState={{ selected }}
+						onPress={() => {
+							if (!selected) onChange(option.value)
+						}}
+						style={({ pressed }) => ({
+							paddingHorizontal: 10,
+							paddingVertical: 5,
+							borderRadius: 999,
+							backgroundColor: selected
+								? '#5865F2'
+								: 'rgba(255, 255, 255, 0.08)',
+							opacity: pressed ? 0.78 : 1,
+						})}
+					>
+						<Text
+							variant="body-xs/semibold"
+							style={{ color: selected ? '#FFFFFF' : '#B5BAC1' }}
+						>
+							{option.label}
+						</Text>
+					</Pressable>
+				)
+			})}
+		</View>
+	)
 }

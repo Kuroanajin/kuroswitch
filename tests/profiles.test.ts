@@ -3,9 +3,12 @@ import {
 	applyImportedRecords,
 	detectBackupFormat,
 	formatProfileName,
+	formatRelativeTime,
 	mergeProfileRecord,
+	normalizeTagColor,
 	removeProfileFromConfig,
 	reorderProfileIds,
+	sortProfileList,
 } from '../plugins/kuroswitch/js/core/profileState'
 import { DefaultConfig } from '../plugins/kuroswitch/js/core/schema'
 
@@ -175,8 +178,121 @@ describe('KuroSwitch profile state reducers', () => {
 		expect(DefaultConfig.rememberLastProfile).toBe(true)
 		expect(DefaultConfig.isolateNotifications).toBe(true)
 		expect(DefaultConfig.holdProfileTabForKuroSwitch).toBe(true)
+		expect(DefaultConfig.autoSyncActiveProfile).toBe(true)
+		expect(DefaultConfig.autoClearClipboard).toBe(true)
+		expect(DefaultConfig.sortMode).toBe('manual')
+		expect(DefaultConfig.pinDigest).toBeNull()
 		expect(DefaultConfig.pendingAutoCapture).toBe(false)
 		expect(DefaultConfig.pendingCaptureExcludeId).toBeNull()
 		expect(DefaultConfig.pendingAutoCaptureStartedAt).toBeNull()
+		expect(DefaultConfig.pendingReturnProfileId).toBeNull()
+	})
+
+	it('sorts profiles by manual, recent, and alphabetical modes and formats relative times', () => {
+		const profiles = [
+			{
+				id: '1',
+				username: 'zoe',
+				discriminator: '0',
+				avatar: null,
+				displayName: 'Zoe',
+				token: 'a.b.c',
+				addedAt: 1000,
+				lastUsedAt: 5000,
+			},
+			{
+				id: '2',
+				username: 'alpha',
+				discriminator: '0',
+				avatar: null,
+				displayName: 'Alpha',
+				token: 'd.e.f',
+				addedAt: 2000,
+				lastUsedAt: 9000,
+			},
+			{
+				id: '3',
+				username: 'mike',
+				discriminator: '0',
+				avatar: null,
+				displayName: 'Mike',
+				token: 'g.h.i',
+				addedAt: 3000,
+			},
+		]
+
+		expect(sortProfileList(profiles, 'manual', false).map(p => p.id)).toEqual([
+			'1',
+			'2',
+			'3',
+		])
+		expect(sortProfileList(profiles, 'recent', false).map(p => p.id)).toEqual([
+			'2',
+			'1',
+			'3',
+		])
+		expect(sortProfileList(profiles, 'alpha', false).map(p => p.id)).toEqual([
+			'2',
+			'3',
+			'1',
+		])
+
+		const now = 1_000_000_000
+		expect(formatRelativeTime(undefined, now)).toBeNull()
+		expect(formatRelativeTime(now - 20_000, now)).toBe('just now')
+		expect(formatRelativeTime(now - 5 * 60_000, now)).toBe('5m ago')
+		expect(formatRelativeTime(now - 3 * 3_600_000, now)).toBe('3h ago')
+		expect(formatRelativeTime(now - 4 * 86_400_000, now)).toBe('4d ago')
+		expect(formatRelativeTime(now - 21 * 86_400_000, now)).toBe('3w ago')
+	})
+
+	it('preserves tag colors, private notes, and lastUsedAt across refreshes and imports', () => {
+		expect(normalizeTagColor('green')).toBe('green')
+		expect(normalizeTagColor('neon-invalid')).toBeUndefined()
+
+		const imported = applyImportedRecords(
+			DefaultConfig,
+			[
+				{
+					id: '50',
+					username: 'kuro',
+					token: 'a.b.c',
+					label: 'Main',
+					labelColor: 'blurple',
+					memo: 'Primary personal account',
+					lastUsedAt: 42_000,
+				},
+			],
+			['50'],
+			true,
+			50_000,
+		)
+
+		expect(imported.next.profiles['50'].label).toBe('Main')
+		expect(imported.next.profiles['50'].labelColor).toBe('blurple')
+		expect(imported.next.profiles['50'].memo).toBe('Primary personal account')
+		expect(imported.next.profiles['50'].lastUsedAt).toBe(42_000)
+
+		const refreshed = mergeProfileRecord(
+			imported.next,
+			{
+				id: '50',
+				username: 'kuro_new',
+				discriminator: '0',
+				avatar: 'new_av',
+				displayName: 'Kuro',
+				token: 'x.y.z',
+			},
+			60_000,
+		)
+		expect(refreshed.next.profiles['50'].label).toBe('Main')
+		expect(refreshed.next.profiles['50'].labelColor).toBe('blurple')
+		expect(refreshed.next.profiles['50'].memo).toBe('Primary personal account')
+		expect(refreshed.next.profiles['50'].lastUsedAt).toBe(42_000)
+
+		const withReturn = { ...refreshed.next, pendingReturnProfileId: '50' }
+		expect(
+			removeProfileFromConfig(withReturn, '50').pendingReturnProfileId,
+		).toBeNull()
 	})
 })

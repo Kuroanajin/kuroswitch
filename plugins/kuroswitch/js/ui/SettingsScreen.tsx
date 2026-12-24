@@ -1,3 +1,4 @@
+import { getAssetIdByName } from '@valenced/assets'
 import Page from '@valenced/components/Page'
 import SearchInput from '@valenced/components/SearchInput'
 import TableRowAssetIcon from '@valenced/components/TableRowAssetIcon'
@@ -9,26 +10,49 @@ import {
 	cancelAutoCapture,
 	captureActiveProfile,
 	formatProfileName,
+	isPinEnabled,
+	isPinUnlocked,
 	listProfiles,
+	lockPinSession,
 	readConfig,
 	resetActiveSession,
 	setConfigFlag,
 	verifyAllProfiles,
+	wipeAllData,
 } from '../core/profiles'
 import { useDiscordStores } from '../hooks/useDiscordStores'
 import { refreshYouBar } from '../integrations/youbar'
 import { openAddProfileSheet } from './AddProfileSheet'
 import { openBackupSheet } from './BackupSheet'
 import { confirmDialog, notify } from './feedback'
-import { describeProfile, ProfileAvatar, ProfileHeadline } from './ProfileBadge'
+import { openPinSheet, requirePinUnlocked } from './PinSheet'
+import {
+	describeProfile,
+	ProfileAvatar,
+	ProfileHeadline,
+	SortModeBar,
+} from './ProfileBadge'
 import { openProfileEditorSheet } from './ProfileEditorSheet'
 import { openSwitcherSheet } from './SwitcherSheet'
+import { runSwitchFlow } from './switchFlow'
 import type { PluginSettingsComponent } from '@valenced/plugins/types'
 import type { ComponentProps } from 'react'
-import type { BulkCheckProgress, KuroSwitchConfig } from '../core/schema'
+import type {
+	BulkCheckProgress,
+	KuroSwitchConfig,
+	Profile,
+} from '../core/schema'
 
-const { Button, Card, Stack, TableRow, TableRowGroup, TableSwitchRow, Text } =
-	Design
+const {
+	Button,
+	Card,
+	IconButton,
+	Stack,
+	TableRow,
+	TableRowGroup,
+	TableSwitchRow,
+	Text,
+} = Design
 
 type SettingsScreenProps = ComponentProps<
 	PluginSettingsComponent<{ jsonStorage: KuroSwitchConfig }>
@@ -51,9 +75,16 @@ export default function SettingsScreen({
 
 	const [search, setSearch] = useState('')
 	const [capturing, setCapturing] = useState(false)
+	const [switchingId, setSwitchingId] = useState<string | null>(null)
+	const [, setPinTick] = useState(0)
 	const [checkProgress, setCheckProgress] = useState<BulkCheckProgress | null>(
 		null,
 	)
+
+	const pinEnabled = isPinEnabled(storage)
+	const pinUnlocked = isPinUnlocked(storage)
+	const vaultLocked = pinEnabled && !pinUnlocked
+	const moreIcon = getAssetIdByName('MoreHorizontalIcon')
 
 	const unmountedRef = useRef(false)
 	useEffect(() => {
@@ -73,9 +104,27 @@ export default function SettingsScreen({
 			p =>
 				p.username.toLowerCase().includes(term) ||
 				p.displayName.toLowerCase().includes(term) ||
-				(p.label?.toLowerCase().includes(term) ?? false),
+				(p.label?.toLowerCase().includes(term) ?? false) ||
+				(p.memo?.toLowerCase().includes(term) ?? false),
 		)
 	}, [profiles, search])
+
+	const handleDirectSwitch = (profile: Profile) => {
+		if (profile.id === activeId || switchingId) return
+		requirePinUnlocked(storage, () => {
+			setPinTick(t => t + 1)
+			runSwitchFlow({
+				storage,
+				pluginId,
+				target: profile,
+				onBusyChange: busy => {
+					if (!unmountedRef.current) {
+						setSwitchingId(busy ? profile.id : null)
+					}
+				},
+			})
+		})
+	}
 
 	const handleCaptureActive = async () => {
 		setCapturing(true)
@@ -117,11 +166,11 @@ export default function SettingsScreen({
 			key: 'kuroswitch-reset-session',
 			title: 'Reset Active Session',
 			message:
-				'Drops only the active local session without revoking saved tokens on Discord. Your profiles stay intact.',
+				'Drops only the active local session without revoking saved tokens on Discord. You can tap the top-right pill on the login screen to return any time.',
 			confirmLabel: 'Reset Session',
 			destructive: true,
 			onConfirm: async () => {
-				const ok = await resetActiveSession()
+				const ok = await resetActiveSession(storage)
 				if (!ok) {
 					notify(
 						'KUROSWITCH_RESET_ERR',
@@ -131,6 +180,69 @@ export default function SettingsScreen({
 				}
 			},
 		})
+	}
+
+	const handleWipeAll = () => {
+		requirePinUnlocked(
+			storage,
+			() => {
+				setPinTick(t => t + 1)
+				confirmDialog({
+					key: 'kuroswitch-wipe-all',
+					title: 'Wipe All KuroSwitch Data',
+					message:
+						'Permanently deletes all saved accounts, custom tags, notes, PIN lock, local disk mirror, and saved backup file. Your active Discord session will not be logged out.',
+					confirmLabel: 'Wipe Everything',
+					destructive: true,
+					onConfirm: async () => {
+						await wipeAllData(storage, pluginId)
+						refreshYouBar()
+						setPinTick(t => t + 1)
+						notify(
+							'KUROSWITCH_WIPED',
+							'All KuroSwitch data wiped.',
+							'default',
+							'TrashIcon',
+						)
+					},
+				})
+			},
+			'Enter PIN to wipe all KuroSwitch data',
+		)
+	}
+
+	if (vaultLocked) {
+		return (
+			<Page>
+				<ScrollView
+					contentContainerStyle={{ paddingBottom: 48 }}
+					keyboardShouldPersistTaps="handled"
+				>
+					<Stack spacing={16}>
+						<Card variant="primary" border="subtle" style={{ padding: 18 }}>
+							<Stack spacing={12}>
+								<Text variant="heading-md/semibold" color="text-strong">
+									KuroSwitch Locked
+								</Text>
+								<Text variant="body-sm/normal" color="text-muted">
+									Saved accounts, private notes, and vault controls are hidden
+									until you unlock with your local PIN.
+								</Text>
+								<Button
+									variant="primary"
+									text="Unlock KuroSwitch"
+									onPress={() =>
+										openPinSheet(storage, 'unlock', {
+											onSuccess: () => setPinTick(t => t + 1),
+										})
+									}
+								/>
+							</Stack>
+						</Card>
+					</Stack>
+				</ScrollView>
+			</Page>
+		)
 	}
 
 	return (
@@ -184,7 +296,12 @@ export default function SettingsScreen({
 									variant="primary"
 									text="Switch"
 									style={{ flex: 1 }}
-									onPress={() => openSwitcherSheet(storage, pluginId)}
+									onPress={() =>
+										requirePinUnlocked(storage, () => {
+											setPinTick(t => t + 1)
+											openSwitcherSheet(storage, pluginId)
+										})
+									}
 								/>
 								<Button
 									size="sm"
@@ -232,10 +349,19 @@ export default function SettingsScreen({
 						<SearchInput
 							value={search}
 							onChange={setSearch}
-							placeholder="Search profiles or tags..."
+							placeholder="Search profiles, tags, or notes..."
 							size="md"
 							isClearable
 							onClear={() => setSearch('')}
+						/>
+					)}
+
+					{profiles.length >= 2 && (
+						<SortModeBar
+							value={config.sortMode}
+							onChange={next => {
+								void setConfigFlag(storage, pluginId, 'sortMode', next)
+							}}
 						/>
 					)}
 
@@ -257,6 +383,7 @@ export default function SettingsScreen({
 						) : (
 							filteredProfiles.map(profile => {
 								const isActive = profile.id === activeId
+								const isBusy = switchingId === profile.id
 								const title = formatProfileName(profile, config.preferUsername)
 
 								return (
@@ -274,9 +401,33 @@ export default function SettingsScreen({
 										}
 										label={<ProfileHeadline title={title} profile={profile} />}
 										subLabel={describeProfile(profile, isActive)}
-										arrow
-										onPress={() =>
-											openProfileEditorSheet(storage, pluginId, profile.id)
+										onPress={() => {
+											if (isActive) {
+												openProfileEditorSheet(storage, pluginId, profile.id)
+											} else {
+												handleDirectSwitch(profile)
+											}
+										}}
+										trailing={
+											isBusy ? (
+												<Text variant="body-sm/normal" color="text-muted">
+													Switching...
+												</Text>
+											) : moreIcon != null ? (
+												<IconButton
+													size="sm"
+													variant="tertiary"
+													icon={moreIcon}
+													accessibilityLabel={`Manage ${profile.username}`}
+													onPress={() =>
+														openProfileEditorSheet(
+															storage,
+															pluginId,
+															profile.id,
+														)
+													}
+												/>
+											) : undefined
 										}
 									/>
 								)
@@ -335,6 +486,68 @@ export default function SettingsScreen({
 					</TableRowGroup>
 
 					<TableRowGroup title="PRIVACY & SESSION">
+						<TableSwitchRow
+							icon={<TableRowAssetIcon name="RetryIcon" />}
+							label="Auto-Sync Active"
+							subLabel="Silently refresh saved active account token & avatar"
+							value={config.autoSyncActiveProfile}
+							onValueChange={value => {
+								void setConfigFlag(
+									storage,
+									pluginId,
+									'autoSyncActiveProfile',
+									value,
+								)
+							}}
+						/>
+						<TableRow
+							icon={<TableRowAssetIcon name="EyeSlashIcon" />}
+							label={pinEnabled ? 'PIN Lock (Enabled)' : 'PIN Lock'}
+							subLabel={
+								pinEnabled
+									? 'Tap to disable local PIN protection'
+									: 'Require a local PIN to switch accounts or export'
+							}
+							arrow={!pinEnabled || !pinUnlocked}
+							trailing={
+								pinEnabled && pinUnlocked ? (
+									<Button
+										size="sm"
+										variant="secondary"
+										text="Lock Now"
+										onPress={() => {
+											lockPinSession()
+											setPinTick(t => t + 1)
+											notify(
+												'KUROSWITCH_LOCKED',
+												'KuroSwitch locked.',
+												'default',
+												'EyeSlashIcon',
+											)
+										}}
+									/>
+								) : undefined
+							}
+							onPress={() =>
+								openPinSheet(storage, pinEnabled ? 'disable' : 'setup', {
+									onSuccess: () => setPinTick(t => t + 1),
+								})
+							}
+						/>
+						<TableSwitchRow
+							icon={<TableRowAssetIcon name="CopyIcon" />}
+							label="Auto-Clear Clipboard"
+							subLabel="Wipe copied tokens (30s) & backups (60s) automatically"
+							value={config.autoClearClipboard}
+							onValueChange={value => {
+								void setConfigFlag(
+									storage,
+									pluginId,
+									'autoClearClipboard',
+									value,
+								)
+							}}
+						/>
 						<TableSwitchRow
 							icon={<TableRowAssetIcon name="RetryIcon" />}
 							label="Clean Reload"
@@ -413,11 +626,20 @@ export default function SettingsScreen({
 
 					<TableRowGroup title="BACKUP & RESET">
 						<TableRow
-							icon={<TableRowAssetIcon name="CopyIcon" />}
+							icon={<TableRowAssetIcon name="FileIcon" />}
 							label="Encrypted Backup"
-							subLabel="Export or restore with password protection"
+							subLabel="Save to file, copy JSON, or restore with password"
 							arrow
-							onPress={() => openBackupSheet(storage, pluginId, 'export')}
+							onPress={() =>
+								requirePinUnlocked(
+									storage,
+									() => {
+										setPinTick(t => t + 1)
+										openBackupSheet(storage, pluginId, 'export')
+									},
+									'Enter PIN to access encrypted backups',
+								)
+							}
 						/>
 						<TableRow
 							icon={<TableRowAssetIcon variant="danger" name="DoorExitIcon" />}
@@ -426,6 +648,14 @@ export default function SettingsScreen({
 							variant="danger"
 							arrow
 							onPress={handleResetSession}
+						/>
+						<TableRow
+							icon={<TableRowAssetIcon variant="danger" name="TrashIcon" />}
+							label="Wipe All Data"
+							subLabel="Delete all saved profiles, disk mirror, and backup file"
+							variant="danger"
+							arrow
+							onPress={handleWipeAll}
 						/>
 					</TableRowGroup>
 				</Stack>

@@ -1,16 +1,20 @@
 import { ActionSheetActionCreators } from '@valenced/discord/actions'
 import { Design } from '@valenced/discord/design'
 import { Clipboard } from '@valenced/externals/react-native-clipboard'
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { ScrollView, View } from 'react-native'
 import {
 	buildBackupJson,
+	checkLocalBackupFile,
 	detectBackupFormat,
+	exportBackupToFile,
 	listProfiles,
+	loadBackupFromFile,
 	readConfig,
+	removeLocalBackupFile,
 	restoreBackupJson,
 } from '../core/profiles'
-import { notify } from './feedback'
+import { copySecretToClipboard, notify } from './feedback'
 import { SheetCloseButton, StatusBanner } from './ProfileBadge'
 import type { JsonStorage } from '@valenced/json-storage'
 import type { KuroSwitchConfig } from '../core/schema'
@@ -53,8 +57,19 @@ function BackupSheetContent({
 	const [importInput, setImportInput] = useState('')
 	const [importPass, setImportPass] = useState('')
 	const [overwriteExisting, setOverwriteExisting] = useState(false)
+	const [hasLocalFile, setHasLocalFile] = useState(false)
 	const [error, setError] = useState<string | null>(null)
 	const [busy, setBusy] = useState(false)
+
+	useEffect(() => {
+		let cancelled = false
+		void checkLocalBackupFile(pluginId).then(found => {
+			if (!cancelled) setHasLocalFile(found)
+		})
+		return () => {
+			cancelled = true
+		}
+	}, [pluginId])
 
 	const detected = useMemo(() => {
 		if (!importInput.trim()) return null
@@ -70,12 +85,13 @@ function BackupSheetContent({
 
 	const copyResult = (json: string, count: number, encrypted: boolean) => {
 		try {
-			Clipboard.setString(json)
+			copySecretToClipboard(json, config.autoClearClipboard, 60_000)
+			const suffix = config.autoClearClipboard ? ' (clears in 60s)' : ''
 			notify(
 				'KUROSWITCH_EXPORTED',
 				encrypted
-					? `Copied encrypted backup (${count} profiles).`
-					: `Copied plaintext backup (${count} profiles).`,
+					? `Copied encrypted backup (${count} profiles)${suffix}.`
+					: `Copied plaintext backup (${count} profiles)${suffix}.`,
 				'success',
 				'CopyIcon',
 			)
@@ -85,18 +101,24 @@ function BackupSheetContent({
 		}
 	}
 
-	const handleEncryptedExport = async () => {
-		setError(null)
+	const validateExportPassword = (): string | null => {
 		if (exportableCount === 0) {
-			setError('No saved profiles with tokens to export.')
-			return
+			return 'No saved profiles with tokens to export.'
 		}
 		if (exportPass.trim().length < 4) {
-			setError('Use a password of at least 4 characters.')
-			return
+			return 'Use a password of at least 4 characters.'
 		}
 		if (exportPass !== exportPassConfirm) {
-			setError('Passwords do not match.')
+			return 'Passwords do not match.'
+		}
+		return null
+	}
+
+	const handleEncryptedExport = async () => {
+		setError(null)
+		const err = validateExportPassword()
+		if (err) {
+			setError(err)
 			return
 		}
 
@@ -104,11 +126,69 @@ function BackupSheetContent({
 		try {
 			const { json, count } = await buildBackupJson(storage, exportPass.trim())
 			copyResult(json, count, true)
-		} catch (err) {
-			setError(err instanceof Error ? err.message : 'Encryption failed.')
+		} catch (e) {
+			setError(e instanceof Error ? e.message : 'Encryption failed.')
 		} finally {
 			setBusy(false)
 		}
+	}
+
+	const handleSaveEncryptedFile = async () => {
+		setError(null)
+		const err = validateExportPassword()
+		if (err) {
+			setError(err)
+			return
+		}
+
+		setBusy(true)
+		try {
+			const { count } = await exportBackupToFile(
+				storage,
+				pluginId,
+				exportPass.trim(),
+			)
+			setHasLocalFile(true)
+			notify(
+				'KUROSWITCH_FILE_EXPORTED',
+				`Saved encrypted backup file (${count} profiles).`,
+				'success',
+				'FileIcon',
+			)
+			close()
+		} catch (e) {
+			setError(e instanceof Error ? e.message : 'Could not save backup file.')
+		} finally {
+			setBusy(false)
+		}
+	}
+
+	const handleLoadBackupFile = async () => {
+		setError(null)
+		setBusy(true)
+		const res = await loadBackupFromFile(pluginId)
+		setBusy(false)
+		if (res.exists && res.content?.trim()) {
+			setImportInput(res.content.trim())
+			setHasLocalFile(true)
+		} else {
+			setHasLocalFile(false)
+			setError('No saved backup file found.')
+		}
+	}
+
+	const handleDeleteBackupFile = async () => {
+		setError(null)
+		setBusy(true)
+		await removeLocalBackupFile(pluginId)
+		setBusy(false)
+		setHasLocalFile(false)
+		notify(
+			'KUROSWITCH_FILE_DELETED',
+			'Deleted saved local backup file.',
+			'default',
+			'TrashIcon',
+		)
 	}
 
 	const handlePlainExport = async () => {
@@ -248,18 +328,40 @@ function BackupSheetContent({
 								/>
 							</Stack>
 
-							<Button
-								variant="primary"
-								text={busy ? 'Encrypting...' : 'Copy Encrypted Backup'}
-								loading={busy}
-								disabled={
-									busy ||
-									exportableCount === 0 ||
-									exportPass.trim().length < 4 ||
-									exportPass !== exportPassConfirm
-								}
-								onPress={handleEncryptedExport}
-							/>
+							<View style={{ flexDirection: 'row', gap: 8 }}>
+								<Button
+									variant="primary"
+									text={busy ? 'Encrypting...' : 'Save to File'}
+									style={{ flex: 1 }}
+									loading={busy}
+									disabled={
+										busy ||
+										exportableCount === 0 ||
+										exportPass.trim().length < 4 ||
+										exportPass !== exportPassConfirm
+									}
+									onPress={handleSaveEncryptedFile}
+								/>
+								<Button
+									variant="secondary"
+									text="Copy JSON"
+									style={{ flex: 1 }}
+									disabled={
+										busy ||
+										exportableCount === 0 ||
+										exportPass.trim().length < 4 ||
+										exportPass !== exportPassConfirm
+									}
+									onPress={handleEncryptedExport}
+								/>
+							</View>
+
+							{hasLocalFile && (
+								<Text variant="body-xs/medium" color="text-muted">
+									Local encrypted file exists in plugin storage
+									(kuroswitch.backup.json).
+								</Text>
+							)}
 
 							{config.allowRawTokenAccess && (
 								<Button
@@ -272,13 +374,28 @@ function BackupSheetContent({
 						</>
 					) : (
 						<>
-							<Button
-								size="sm"
-								variant="secondary"
-								text="Load JSON from Clipboard"
-								disabled={busy}
-								onPress={handlePasteClipboard}
-							/>
+							<View style={{ flexDirection: 'row', gap: 8 }}>
+								{hasLocalFile && (
+									<Button
+										size="sm"
+										variant="primary"
+										text="Load Saved File"
+										style={{ flex: 1 }}
+										disabled={busy}
+										onPress={handleLoadBackupFile}
+									/>
+								)}
+								<Button
+									size="sm"
+									variant="secondary"
+									text={
+										hasLocalFile ? 'Paste Clipboard' : 'Load from Clipboard'
+									}
+									style={{ flex: 1 }}
+									disabled={busy}
+									onPress={handlePasteClipboard}
+								/>
+							</View>
 
 							<TextArea
 								label="Backup Payload"
@@ -339,6 +456,16 @@ function BackupSheetContent({
 								}
 								onPress={handleImport}
 							/>
+
+							{hasLocalFile && (
+								<Button
+									size="sm"
+									variant="destructive"
+									text="Delete Saved Backup File"
+									disabled={busy}
+									onPress={handleDeleteBackupFile}
+								/>
+							)}
 						</>
 					)}
 				</Stack>

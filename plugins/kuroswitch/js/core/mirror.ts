@@ -1,10 +1,12 @@
 import { exists, readFile, rm, writeFile } from '@valenced/modules/native/fs'
 import { pluginStorageDirFor } from '@valenced/plugins/constants'
 import { DefaultConfig } from './schema'
+import { formatSafeError } from './security'
 import type { JsonStorage } from '@valenced/json-storage'
 import type { KuroSwitchConfig, Profile } from './schema'
 
 const MIRROR_FILENAME = 'kuroswitch.vault.json'
+const BACKUP_FILENAME = 'kuroswitch.backup.json'
 
 interface DiskMirrorDocument {
 	version: 1
@@ -21,7 +23,7 @@ function getMirrorPath(pluginId: string): string {
 
 function enqueueDiskOp(task: () => Promise<void>): Promise<void> {
 	writeQueue = writeQueue.then(task, task).catch(error => {
-		console.error('[KuroSwitch] Disk mirror error:', error)
+		console.error('[KuroSwitch] Disk mirror error:', formatSafeError(error))
 	})
 	return writeQueue
 }
@@ -104,11 +106,25 @@ export async function reconcileDiskMirror(
 					for (const profile of Object.values(diskProfiles)) absorb(profile)
 
 					if (restored > 0) {
+						// Re-read the latest storage state right before writing so startup
+						// reconciliation never overwrites concurrent flag updates (PIN,
+						// auto-capture, sortMode, etc.).
+						const latest = { ...DefaultConfig, ...(storage.cache ?? {}) }
+						const finalProfiles: Record<string, Profile> = {
+							...mergedProfiles,
+							...(latest.profiles ?? {}),
+						}
+						const finalOrder = [...(latest.order ?? [])]
+						for (const id of mergedOrder) {
+							if (finalProfiles[id] && !finalOrder.includes(id)) {
+								finalOrder.push(id)
+							}
+						}
 						await storage.set(
 							{
-								...current,
-								profiles: mergedProfiles,
-								order: mergedOrder,
+								...latest,
+								profiles: finalProfiles,
+								order: finalOrder,
 							},
 							true,
 						)
@@ -127,7 +143,10 @@ export async function reconcileDiskMirror(
 			mirrorNeedsWrite = true
 		}
 	} catch (error) {
-		console.error('[KuroSwitch] Failed to read disk mirror:', error)
+		console.error(
+			'[KuroSwitch] Failed to read disk mirror:',
+			formatSafeError(error),
+		)
 	}
 
 	if (mirrorNeedsWrite) {
@@ -139,6 +158,57 @@ export async function reconcileDiskMirror(
 
 export function clearDiskMirror(pluginId: string): Promise<void> {
 	const path = getMirrorPath(pluginId)
+	return enqueueDiskOp(async () => {
+		if (await exists(path)) {
+			await rm(path)
+		}
+	})
+}
+
+export function getBackupFilePath(pluginId: string): string {
+	return `${pluginStorageDirFor(pluginId)}/${BACKUP_FILENAME}`
+}
+
+export async function writeBackupFile(
+	pluginId: string,
+	content: string,
+): Promise<string> {
+	const path = getBackupFilePath(pluginId)
+	await enqueueDiskOp(async () => {
+		await writeFile(path, content)
+	})
+	return path
+}
+
+export async function hasBackupFile(pluginId: string): Promise<boolean> {
+	try {
+		return await exists(getBackupFilePath(pluginId))
+	} catch {
+		return false
+	}
+}
+
+export async function readBackupFile(
+	pluginId: string,
+): Promise<{ exists: boolean; content: string | null; path: string }> {
+	const path = getBackupFilePath(pluginId)
+	try {
+		if (!(await exists(path))) {
+			return { exists: false, content: null, path }
+		}
+		const content = await readFile(path)
+		return { exists: true, content: content ?? null, path }
+	} catch (error) {
+		console.error(
+			'[KuroSwitch] Failed to read local backup file:',
+			formatSafeError(error),
+		)
+		return { exists: false, content: null, path }
+	}
+}
+
+export function deleteBackupFile(pluginId: string): Promise<void> {
+	const path = getBackupFilePath(pluginId)
 	return enqueueDiskOp(async () => {
 		if (await exists(path)) {
 			await rm(path)

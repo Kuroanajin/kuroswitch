@@ -3,10 +3,53 @@ import {
 	ToastActionCreators,
 } from '@valenced/discord/actions'
 import { Design } from '@valenced/discord/design'
+import { Clipboard } from '@valenced/externals/react-native-clipboard'
 import { lookupGeneratedIconComponent } from '@valenced/utils/discord'
 import { useEffect, useState } from 'react'
+import { formatSafeError } from '../core/security'
 
 const { AlertActionButton, AlertModal, Text } = Design
+
+let clipboardWipeTimer: ReturnType<typeof setTimeout> | null = null
+let lastCopiedSecret: string | null = null
+
+export function cancelPendingClipboardWipes(): void {
+	if (clipboardWipeTimer !== null) {
+		clearTimeout(clipboardWipeTimer)
+		clipboardWipeTimer = null
+	}
+	lastCopiedSecret = null
+}
+
+/**
+ * Copies a sensitive secret to the system clipboard and, when `autoClear` is
+ * enabled, overwrites it with an empty string after `ttlMs` ONLY if the
+ * clipboard still holds the same copied value.
+ */
+export function copySecretToClipboard(
+	secret: string,
+	autoClear: boolean,
+	ttlMs: number,
+): void {
+	Clipboard.setString(secret)
+	cancelPendingClipboardWipes()
+	if (!autoClear) return
+
+	lastCopiedSecret = secret
+	clipboardWipeTimer = setTimeout(() => {
+		const expected = lastCopiedSecret
+		clipboardWipeTimer = null
+		lastCopiedSecret = null
+		if (!expected) return
+		void Promise.resolve(Clipboard.getString())
+			.then(current => {
+				if (current === expected) {
+					Clipboard.setString('')
+				}
+			})
+			.catch(() => {})
+	}, ttlMs)
+}
 
 const DEFAULT_TOAST_DURATION_MS = 3500
 const TOAST_EXIT_GRACE_MS = 280
@@ -115,7 +158,7 @@ export function notify(
 		const icon = iconName ? lookupGeneratedIconComponent(iconName) : undefined
 		ToastActionCreators.open(key, { text, variant, icon })
 	} catch (error) {
-		console.warn('[KuroSwitch] Toast failed:', error)
+		console.warn('[KuroSwitch] Toast failed:', formatSafeError(error))
 	}
 }
 

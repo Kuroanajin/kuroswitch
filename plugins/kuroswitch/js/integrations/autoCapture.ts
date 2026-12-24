@@ -1,7 +1,9 @@
 import { onFluxEventDispatched } from '@valenced/discord/flux'
-import { getUserStore } from '../core/gateway'
+import { getActiveUser, getUserStore } from '../core/gateway'
 import {
+	clearReturnOffer,
 	handleStartupAutoCapture,
+	syncActiveSavedProfile,
 	tryCompleteAutoCapture,
 } from '../core/profiles'
 import type { JsonStorage } from '@valenced/json-storage'
@@ -17,6 +19,8 @@ export interface AutoCaptureCallbacks {
  * - Auto-captures newly signed-up / logged-in accounts when armed.
  * - On cold restart while still logged out, restores the previously active
  *   profile automatically so closing Discord never leaves you logged out.
+ * - Silently keeps saved active profile tokens/avatars fresh and clears stale
+ *   Reset Session return offers once signed in.
  */
 export function attachAutoCapture(
 	storage: JsonStorage<KuroSwitchConfig>,
@@ -31,6 +35,11 @@ export function attachAutoCapture(
 		void tryCompleteAutoCapture(storage, pluginId).then(profile => {
 			if (profile) {
 				callbacks.onCaptured(profile)
+				return
+			}
+			if (getActiveUser()?.id) {
+				void clearReturnOffer(storage)
+				void syncActiveSavedProfile(storage, pluginId)
 			}
 		})
 	}
@@ -68,7 +77,8 @@ export function attachAutoCapture(
 	)
 
 	// Wait briefly on startup for Discord stores & JsonStorage to hydrate,
-	// then either capture a newly created account or restore the previous one.
+	// then either capture a newly created account, restore a cancelled flow,
+	// or silently sync the active saved profile.
 	startupTimer = setTimeout(() => {
 		startupTimer = null
 		void handleStartupAutoCapture(storage, pluginId).then(outcome => {
@@ -76,6 +86,9 @@ export function attachAutoCapture(
 				callbacks.onCaptured(outcome.profile)
 			} else if (outcome.action === 'restored') {
 				callbacks.onRestored(outcome.profile)
+			} else if (getActiveUser()?.id) {
+				void clearReturnOffer(storage)
+				void syncActiveSavedProfile(storage, pluginId)
 			}
 		})
 	}, 900)

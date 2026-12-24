@@ -1,3 +1,4 @@
+import { zeroBytes } from './security'
 import type { EncryptedVaultEnvelope } from './schema'
 
 const BACKUP_FORMAT = 'kuroswitch-backup' as const
@@ -304,6 +305,8 @@ function createHmacContext(key: Uint8Array): HmacContext {
 	for (let i = 0; i < 64; i++) pad[i] = block[i] ^ 0x5c
 	compressBlock(outerMidstate, pad, 0, w)
 
+	zeroBytes(block, pad)
+
 	// Pre-populate constant SHA-256 padding for the 32-byte outer digest block (total = 96 bytes = 768 bits)
 	const outerBlock = new Uint8Array(64)
 	outerBlock[32] = 0x80
@@ -336,11 +339,27 @@ function hmacInto(ctx: HmacContext, data: Uint8Array, out: Uint8Array): void {
 	writeStateToBytes(ctx.workState, out)
 }
 
+function disposeHmacContext(ctx: HmacContext): void {
+	zeroBytes(
+		ctx.innerMidstate,
+		ctx.outerMidstate,
+		ctx.w,
+		ctx.workState,
+		ctx.tailBlock,
+		ctx.innerDigest,
+		ctx.outerBlock,
+	)
+}
+
 export function hmacSha256(key: Uint8Array, data: Uint8Array): Uint8Array {
 	const ctx = createHmacContext(key)
 	const out = new Uint8Array(32)
-	hmacInto(ctx, data, out)
-	return out
+	try {
+		hmacInto(ctx, data, out)
+		return out
+	} finally {
+		disposeHmacContext(ctx)
+	}
 }
 
 export function pbkdf2Sha256(
@@ -359,21 +378,26 @@ export function pbkdf2Sha256(
 	const nextU = new Uint8Array(32)
 	const t = new Uint8Array(32)
 
-	for (let blockIndex = 1; blockIndex <= blocks; blockIndex++) {
-		saltView.setUint32(salt.length, blockIndex, false)
-		hmacInto(ctx, saltBlock, u)
-		t.set(u)
-		for (let i = 1; i < iterations; i++) {
-			hmacInto(ctx, u, nextU)
-			u.set(nextU)
-			for (let j = 0; j < 32; j++) {
-				t[j] ^= u[j]
+	try {
+		for (let blockIndex = 1; blockIndex <= blocks; blockIndex++) {
+			saltView.setUint32(salt.length, blockIndex, false)
+			hmacInto(ctx, saltBlock, u)
+			t.set(u)
+			for (let i = 1; i < iterations; i++) {
+				hmacInto(ctx, u, nextU)
+				u.set(nextU)
+				for (let j = 0; j < 32; j++) {
+					t[j] ^= u[j]
+				}
 			}
+			derived.set(t, (blockIndex - 1) * 32)
 		}
-		derived.set(t, (blockIndex - 1) * 32)
-	}
 
-	return derived.subarray(0, dkLen)
+		return derived.slice(0, dkLen)
+	} finally {
+		disposeHmacContext(ctx)
+		zeroBytes(derived, saltBlock, u, nextU, t)
+	}
 }
 
 function yieldFrame(): Promise<void> {
@@ -400,33 +424,38 @@ export async function pbkdf2Sha256Async(
 	const nextU = new Uint8Array(32)
 	const t = new Uint8Array(32)
 
-	for (let blockIndex = 1; blockIndex <= blocks; blockIndex++) {
-		saltView.setUint32(salt.length, blockIndex, false)
-		hmacInto(ctx, saltBlock, u)
-		t.set(u)
+	try {
+		for (let blockIndex = 1; blockIndex <= blocks; blockIndex++) {
+			saltView.setUint32(salt.length, blockIndex, false)
+			hmacInto(ctx, saltBlock, u)
+			t.set(u)
 
-		let i = 1
-		while (i < iterations) {
-			const limit = Math.min(iterations, i + CHUNK_ITERATIONS)
-			for (; i < limit; i++) {
-				hmacInto(ctx, u, nextU)
-				u.set(nextU)
-				for (let j = 0; j < 32; j++) {
-					t[j] ^= u[j]
+			let i = 1
+			while (i < iterations) {
+				const limit = Math.min(iterations, i + CHUNK_ITERATIONS)
+				for (; i < limit; i++) {
+					hmacInto(ctx, u, nextU)
+					u.set(nextU)
+					for (let j = 0; j < 32; j++) {
+						t[j] ^= u[j]
+					}
+				}
+				if (i < iterations) {
+					await yieldFrame()
 				}
 			}
-			if (i < iterations) {
+
+			derived.set(t, (blockIndex - 1) * 32)
+			if (blockIndex < blocks) {
 				await yieldFrame()
 			}
 		}
 
-		derived.set(t, (blockIndex - 1) * 32)
-		if (blockIndex < blocks) {
-			await yieldFrame()
-		}
+		return derived.slice(0, dkLen)
+	} finally {
+		disposeHmacContext(ctx)
+		zeroBytes(derived, saltBlock, u, nextU, t)
 	}
-
-	return derived.subarray(0, dkLen)
 }
 
 function concatBytes(...chunks: Uint8Array[]): Uint8Array {
@@ -496,18 +525,23 @@ function applyCtrKeystream(
 	const counterView = new DataView(blockInput.buffer)
 	const keystream = new Uint8Array(32)
 
-	let offset = 0
-	let counter = 0
-	while (offset < input.length) {
-		counterView.setUint32(nonce.length, counter++, false)
-		hmacInto(ctx, blockInput, keystream)
-		const chunkLen = Math.min(32, input.length - offset)
-		for (let i = 0; i < chunkLen; i++) {
-			output[offset + i] = input[offset + i] ^ keystream[i]
+	try {
+		let offset = 0
+		let counter = 0
+		while (offset < input.length) {
+			counterView.setUint32(nonce.length, counter++, false)
+			hmacInto(ctx, blockInput, keystream)
+			const chunkLen = Math.min(32, input.length - offset)
+			for (let i = 0; i < chunkLen; i++) {
+				output[offset + i] = input[offset + i] ^ keystream[i]
+			}
+			offset += chunkLen
 		}
-		offset += chunkLen
+		return output
+	} finally {
+		disposeHmacContext(ctx)
+		zeroBytes(blockInput, keystream)
 	}
-	return output
 }
 
 function finalizeEncryption(
@@ -519,26 +553,29 @@ function finalizeEncryption(
 ): EncryptedVaultEnvelope {
 	const encKey = keyMaterial.subarray(0, 32)
 	const macKey = keyMaterial.subarray(32, 64)
-
 	const plainBytes = utf8Encode(plaintext)
-	const ciphertext = applyCtrKeystream(encKey, nonce, plainBytes)
-	const mac = hmacSha256(
-		macKey,
-		concatBytes(MAC_DOMAIN, salt, nonce, uint32BE(iterations), ciphertext),
-	)
+	try {
+		const ciphertext = applyCtrKeystream(encKey, nonce, plainBytes)
+		const mac = hmacSha256(
+			macKey,
+			concatBytes(MAC_DOMAIN, salt, nonce, uint32BE(iterations), ciphertext),
+		)
 
-	return {
-		format: BACKUP_FORMAT,
-		version: 1,
-		encrypted: true,
-		kdf: 'pbkdf2-sha256',
-		iterations,
-		cipher: 'hmac-sha256-ctr',
-		salt: bytesToBase64(salt),
-		nonce: bytesToBase64(nonce),
-		ciphertext: bytesToBase64(ciphertext),
-		mac: bytesToBase64(mac),
-		exportedAt: Date.now(),
+		return {
+			format: BACKUP_FORMAT,
+			version: 1,
+			encrypted: true,
+			kdf: 'pbkdf2-sha256',
+			iterations,
+			cipher: 'hmac-sha256-ctr',
+			salt: bytesToBase64(salt),
+			nonce: bytesToBase64(nonce),
+			ciphertext: bytesToBase64(ciphertext),
+			mac: bytesToBase64(mac),
+			exportedAt: Date.now(),
+		}
+	} finally {
+		zeroBytes(plainBytes, keyMaterial)
 	}
 }
 
@@ -588,17 +625,24 @@ function finalizeDecryption(
 ): string {
 	const encKey = keyMaterial.subarray(0, 32)
 	const macKey = keyMaterial.subarray(32, 64)
+	let plainBytes: Uint8Array | undefined
 
-	const actualMac = hmacSha256(
-		macKey,
-		concatBytes(MAC_DOMAIN, salt, nonce, uint32BE(iterations), ciphertext),
-	)
-	if (!constantTimeEqual(actualMac, expectedMac)) {
-		throw new Error('Incorrect password or corrupted backup')
+	try {
+		const actualMac = hmacSha256(
+			macKey,
+			concatBytes(MAC_DOMAIN, salt, nonce, uint32BE(iterations), ciphertext),
+		)
+		const valid = constantTimeEqual(actualMac, expectedMac)
+		zeroBytes(actualMac)
+		if (!valid) {
+			throw new Error('Incorrect password or corrupted backup')
+		}
+
+		plainBytes = applyCtrKeystream(encKey, nonce, ciphertext)
+		return utf8Decode(plainBytes)
+	} finally {
+		zeroBytes(plainBytes, keyMaterial)
 	}
-
-	const plainBytes = applyCtrKeystream(encKey, nonce, ciphertext)
-	return utf8Decode(plainBytes)
 }
 
 export function encryptVault(
@@ -611,8 +655,13 @@ export function encryptVault(
 	}
 	const salt = secureRandomBytes(SALT_BYTES)
 	const nonce = secureRandomBytes(NONCE_BYTES)
-	const keyMaterial = pbkdf2Sha256(utf8Encode(password), salt, iterations, 64)
-	return finalizeEncryption(plaintext, salt, nonce, iterations, keyMaterial)
+	const passBytes = utf8Encode(password)
+	try {
+		const keyMaterial = pbkdf2Sha256(passBytes, salt, iterations, 64)
+		return finalizeEncryption(plaintext, salt, nonce, iterations, keyMaterial)
+	} finally {
+		zeroBytes(passBytes)
+	}
 }
 
 export async function encryptVaultAsync(
@@ -625,13 +674,13 @@ export async function encryptVaultAsync(
 	}
 	const salt = secureRandomBytes(SALT_BYTES)
 	const nonce = secureRandomBytes(NONCE_BYTES)
-	const keyMaterial = await pbkdf2Sha256Async(
-		utf8Encode(password),
-		salt,
-		iterations,
-		64,
-	)
-	return finalizeEncryption(plaintext, salt, nonce, iterations, keyMaterial)
+	const passBytes = utf8Encode(password)
+	try {
+		const keyMaterial = await pbkdf2Sha256Async(passBytes, salt, iterations, 64)
+		return finalizeEncryption(plaintext, salt, nonce, iterations, keyMaterial)
+	} finally {
+		zeroBytes(passBytes)
+	}
 }
 
 export function decryptVault(
@@ -640,15 +689,20 @@ export function decryptVault(
 ): string {
 	const { iterations, salt, nonce, ciphertext, expectedMac } =
 		parseEnvelopeParts(envelope)
-	const keyMaterial = pbkdf2Sha256(utf8Encode(password), salt, iterations, 64)
-	return finalizeDecryption(
-		salt,
-		nonce,
-		iterations,
-		ciphertext,
-		expectedMac,
-		keyMaterial,
-	)
+	const passBytes = utf8Encode(password)
+	try {
+		const keyMaterial = pbkdf2Sha256(passBytes, salt, iterations, 64)
+		return finalizeDecryption(
+			salt,
+			nonce,
+			iterations,
+			ciphertext,
+			expectedMac,
+			keyMaterial,
+		)
+	} finally {
+		zeroBytes(passBytes)
+	}
 }
 
 export async function decryptVaultAsync(
@@ -657,18 +711,78 @@ export async function decryptVaultAsync(
 ): Promise<string> {
 	const { iterations, salt, nonce, ciphertext, expectedMac } =
 		parseEnvelopeParts(envelope)
-	const keyMaterial = await pbkdf2Sha256Async(
-		utf8Encode(password),
-		salt,
-		iterations,
-		64,
-	)
-	return finalizeDecryption(
-		salt,
-		nonce,
-		iterations,
-		ciphertext,
-		expectedMac,
-		keyMaterial,
-	)
+	const passBytes = utf8Encode(password)
+	try {
+		const keyMaterial = await pbkdf2Sha256Async(passBytes, salt, iterations, 64)
+		return finalizeDecryption(
+			salt,
+			nonce,
+			iterations,
+			ciphertext,
+			expectedMac,
+			keyMaterial,
+		)
+	} finally {
+		zeroBytes(passBytes)
+	}
+}
+
+const PIN_DOMAIN = 'kuroswitch:pin:v1:'
+const PIN_ITERATIONS = 5_000
+
+/**
+ * Derives a salted PBKDF2-HMAC-SHA256 digest string for local PIN verification.
+ */
+export async function hashPinAsync(
+	pin: string,
+	iterations = PIN_ITERATIONS,
+): Promise<string> {
+	const clean = pin.trim()
+	if (!clean) {
+		throw new Error('PIN cannot be empty')
+	}
+	const salt = secureRandomBytes(SALT_BYTES)
+	const input = utf8Encode(`${PIN_DOMAIN}${clean}`)
+	let derived: Uint8Array | undefined
+	try {
+		derived = await pbkdf2Sha256Async(input, salt, iterations, 32)
+		return `v1:${iterations}:${bytesToBase64(salt)}:${bytesToBase64(derived)}`
+	} finally {
+		zeroBytes(input, derived)
+	}
+}
+
+/**
+ * Verifies a candidate PIN against a stored digest using constant-time comparison.
+ */
+export async function verifyPinAsync(
+	pin: string,
+	digest: string,
+): Promise<boolean> {
+	let input: Uint8Array | undefined
+	let actual: Uint8Array | undefined
+	let expected: Uint8Array | undefined
+	try {
+		const parts = digest.split(':')
+		if (parts.length !== 4 || parts[0] !== 'v1') return false
+		const iterations = Number.parseInt(parts[1], 10)
+		if (
+			!Number.isInteger(iterations) ||
+			iterations < MIN_ITERATIONS ||
+			iterations > MAX_ITERATIONS
+		) {
+			return false
+		}
+		const salt = base64ToBytes(parts[2])
+		expected = base64ToBytes(parts[3])
+		if (salt.length !== SALT_BYTES || expected.length !== 32) return false
+
+		input = utf8Encode(`${PIN_DOMAIN}${pin.trim()}`)
+		actual = await pbkdf2Sha256Async(input, salt, iterations, 32)
+		return constantTimeEqual(actual, expected)
+	} catch {
+		return false
+	} finally {
+		zeroBytes(input, actual, expected)
+	}
 }

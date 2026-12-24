@@ -3,28 +3,31 @@ import { ActionSheetActionCreators } from '@valenced/discord/actions'
 import { Design } from '@valenced/discord/design'
 import { Clipboard } from '@valenced/externals/react-native-clipboard'
 import { useRef, useState } from 'react'
-import { ScrollView, View } from 'react-native'
+import { Pressable, ScrollView, View } from 'react-native'
 import { getActiveUser } from '../core/gateway'
 import {
-	activateProfile,
 	deleteProfile,
 	formatProfileName,
 	listProfiles,
 	readConfig,
 	reorderProfile,
-	setProfileLabel,
+	setProfileMeta,
+	startNativeAuthAutoCapture,
 	verifySingleProfile,
 } from '../core/profiles'
+import { TAG_COLOR_KEYS, TAG_COLORS } from '../core/schema'
 import { useDiscordStores } from '../hooks/useDiscordStores'
 import { openAddProfileSheet } from './AddProfileSheet'
-import { confirmDialog, notify } from './feedback'
+import { confirmDialog, copySecretToClipboard, notify } from './feedback'
+import { requirePinUnlocked } from './PinSheet'
 import {
 	describeProfile,
 	ProfileAvatar,
 	SheetCloseButton,
 } from './ProfileBadge'
+import { runSwitchFlow } from './switchFlow'
 import type { JsonStorage } from '@valenced/json-storage'
-import type { KuroSwitchConfig, Profile } from '../core/schema'
+import type { KuroSwitchConfig, Profile, TagColorKey } from '../core/schema'
 
 const {
 	ActionSheet,
@@ -33,6 +36,7 @@ const {
 	Stack,
 	TableRow,
 	TableRowGroup,
+	Text,
 	TextInput,
 } = Design
 
@@ -53,18 +57,23 @@ function ProfileEditorSheetContent({
 	useDiscordStores()
 
 	const config = readConfig(storage)
-	const profiles = listProfiles(storage)
-	const liveProfile = profiles.find(p => p.id === profileId)
+	const manualProfiles = listProfiles(storage, false)
+	const liveProfile = manualProfiles.find(p => p.id === profileId)
 	const lastSnapshot = useRef<Profile | undefined>(liveProfile)
 	if (liveProfile) lastSnapshot.current = liveProfile
 	const profile = liveProfile ?? lastSnapshot.current
 
-	const profileIndex = profiles.findIndex(p => p.id === profileId)
-	const activeId = getActiveUser()?.id
+	const profileIndex = manualProfiles.findIndex(p => p.id === profileId)
+	const activeUser = getActiveUser()
+	const activeId = activeUser?.id
 	const isActive = profile?.id === activeId
 
-	const [editingLabel, setEditingLabel] = useState(false)
+	const [editingMeta, setEditingMeta] = useState(false)
 	const [labelDraft, setLabelDraft] = useState(profile?.label ?? '')
+	const [colorDraft, setColorDraft] = useState<TagColorKey>(
+		profile?.labelColor ?? 'slate',
+	)
+	const [memoDraft, setMemoDraft] = useState(profile?.memo ?? '')
 	const [busyTask, setBusyTask] = useState<string | null>(null)
 
 	const close = () => {
@@ -77,33 +86,31 @@ function ProfileEditorSheetContent({
 
 	const title = formatProfileName(profile, config.preferUsername)
 	const canMoveUp = profileIndex > 0
-	const canMoveDown = profileIndex >= 0 && profileIndex < profiles.length - 1
+	const canMoveDown =
+		profileIndex >= 0 && profileIndex < manualProfiles.length - 1
 
-	const handleSwitch = async () => {
-		if (isActive) return
-		setBusyTask('switch')
-		const ok = await activateProfile(storage, profile)
-		setBusyTask(null)
-		if (ok) {
-			ActionSheetActionCreators.hideAllActionSheets()
-		} else {
-			notify(
-				'KUROSWITCH_SWITCH_ERR',
-				`Could not switch to @${profile.username}.`,
-				'critical',
-				'CircleXIcon',
-			)
-		}
+	const handleSwitch = () => {
+		if (isActive || busyTask !== null) return
+		runSwitchFlow({
+			storage,
+			pluginId,
+			target: profile,
+			onBusyChange: busy => setBusyTask(busy ? 'switch' : null),
+		})
 	}
 
-	const handleSaveLabel = async () => {
-		setBusyTask('label')
-		await setProfileLabel(storage, pluginId, profile.id, labelDraft)
+	const handleSaveMeta = async () => {
+		setBusyTask('meta')
+		await setProfileMeta(storage, pluginId, profile.id, {
+			label: labelDraft,
+			labelColor: colorDraft,
+			memo: memoDraft,
+		})
 		setBusyTask(null)
-		setEditingLabel(false)
+		setEditingMeta(false)
 		notify(
-			'KUROSWITCH_LABEL',
-			labelDraft.trim() ? 'Profile tag saved.' : 'Profile tag cleared.',
+			'KUROSWITCH_META',
+			'Profile tag and note updated.',
 			'success',
 			'CircleCheckIcon',
 		)
@@ -135,19 +142,72 @@ function ProfileEditorSheetContent({
 		)
 	}
 
-	const handleCopyToken = () => {
-		if (!config.allowRawTokenAccess || !profile.token) return
+	const handleSignInRefresh = () => {
+		const backLabel = activeUser
+			? `← Back to @${activeUser.username}`
+			: '← Back'
+
+		confirmDialog({
+			key: `kuroswitch-signin-refresh-${profile.id}`,
+			title: `Refresh @${profile.username}`,
+			message: `Your current session is saved first, then Discord's login screen opens. Sign back into @${profile.username} to refresh its token while keeping its tag, note, and order.\n\nTap "${backLabel}" in the top-right corner any time to cancel.`,
+			confirmLabel: 'Continue',
+			onConfirm: async () => {
+				setBusyTask('refresh-signin')
+				ActionSheetActionCreators.hideAllActionSheets()
+				const res = await startNativeAuthAutoCapture(storage, pluginId)
+				setBusyTask(null)
+				if (!res.success) {
+					notify(
+						'KUROSWITCH_REFRESH_SIGNIN_ERR',
+						res.message,
+						'critical',
+						'CircleXIcon',
+					)
+				}
+			},
+		})
+	}
+
+	const handleCopyUserId = () => {
 		try {
-			Clipboard.setString(profile.token)
+			Clipboard.setString(profile.id)
 			notify(
-				'KUROSWITCH_TOKEN_COPIED',
-				`Copied raw token for @${profile.username}. Keep it secret!`,
+				'KUROSWITCH_ID_COPIED',
+				`Copied user ID for @${profile.username}.`,
 				'default',
 				'CopyIcon',
 			)
 		} catch {
 			notify('KUROSWITCH_COPY_ERR', 'Clipboard access failed.', 'critical')
 		}
+	}
+
+	const handleCopyToken = () => {
+		if (!config.allowRawTokenAccess || !profile.token) return
+		requirePinUnlocked(
+			storage,
+			() => {
+				try {
+					copySecretToClipboard(
+						profile.token,
+						config.autoClearClipboard,
+						30_000,
+					)
+					notify(
+						'KUROSWITCH_TOKEN_COPIED',
+						config.autoClearClipboard
+							? `Copied raw token for @${profile.username} (clears in 30s).`
+							: `Copied raw token for @${profile.username}. Keep it secret!`,
+						'default',
+						'CopyIcon',
+					)
+				} catch {
+					notify('KUROSWITCH_COPY_ERR', 'Clipboard access failed.', 'critical')
+				}
+			},
+			'Enter PIN to copy raw token',
+		)
 	}
 
 	const executeRemoval = async () => {
@@ -176,6 +236,21 @@ function ProfileEditorSheetContent({
 		})
 	}
 
+	const signInRefreshRow = (
+		<TableRow
+			icon={<TableRowAssetIcon name="UserPlusIcon" />}
+			label="Sign In to Refresh"
+			subLabel={
+				profile.health === 'invalid'
+					? 'Re-authenticate via Discord to fix expired token'
+					: 'Re-sign in via Discord while keeping tag & note'
+			}
+			arrow
+			disabled={busyTask !== null}
+			onPress={handleSignInRefresh}
+		/>
+	)
+
 	return (
 		<ActionSheet
 			header={
@@ -197,8 +272,8 @@ function ProfileEditorSheetContent({
 			}
 		>
 			<ScrollView
-				style={{ maxHeight: 540 }}
-				contentContainerStyle={{ padding: 16, paddingBottom: 28 }}
+				style={{ maxHeight: 560 }}
+				contentContainerStyle={{ padding: 16, paddingBottom: 36 }}
 				keyboardShouldPersistTaps="handled"
 			>
 				<Stack spacing={16}>
@@ -217,8 +292,8 @@ function ProfileEditorSheetContent({
 					)}
 
 					<TableRowGroup title="ORGANIZATION">
-						{editingLabel ? (
-							<View style={{ padding: 12, gap: 10 }}>
+						{editingMeta ? (
+							<View style={{ padding: 12, gap: 12 }}>
 								<TextInput
 									label="Custom Tag"
 									value={labelDraft}
@@ -226,6 +301,52 @@ function ProfileEditorSheetContent({
 									placeholder="e.g. Main, Gaming, Dev"
 									editable={busyTask === null}
 								/>
+
+								<View style={{ gap: 6 }}>
+									<Text variant="body-xs/semibold" color="text-muted">
+										Tag Color
+									</Text>
+									<View
+										style={{
+											flexDirection: 'row',
+											alignItems: 'center',
+											flexWrap: 'wrap',
+											gap: 10,
+										}}
+									>
+										{TAG_COLOR_KEYS.map(key => {
+											const selected = colorDraft === key
+											return (
+												<Pressable
+													key={key}
+													accessibilityRole="button"
+													accessibilityLabel={`Tag color ${key}`}
+													accessibilityState={{ selected }}
+													onPress={() => setColorDraft(key)}
+													style={{
+														width: 28,
+														height: 28,
+														borderRadius: 14,
+														backgroundColor: TAG_COLORS[key],
+														borderWidth: selected ? 2.5 : 1,
+														borderColor: selected
+															? '#FFFFFF'
+															: 'rgba(255, 255, 255, 0.16)',
+													}}
+												/>
+											)
+										})}
+									</View>
+								</View>
+
+								<TextInput
+									label="Private Note (Optional)"
+									value={memoDraft}
+									onChange={setMemoDraft}
+									placeholder="Stored locally & in encrypted backups..."
+									editable={busyTask === null}
+								/>
+
 								<View style={{ flexDirection: 'row', gap: 8 }}>
 									<Button
 										size="sm"
@@ -234,16 +355,18 @@ function ProfileEditorSheetContent({
 										style={{ flex: 1 }}
 										onPress={() => {
 											setLabelDraft(profile.label ?? '')
-											setEditingLabel(false)
+											setColorDraft(profile.labelColor ?? 'slate')
+											setMemoDraft(profile.memo ?? '')
+											setEditingMeta(false)
 										}}
 									/>
 									<Button
 										size="sm"
 										variant="primary"
-										text="Save Tag"
+										text="Save"
 										style={{ flex: 2 }}
-										loading={busyTask === 'label'}
-										onPress={handleSaveLabel}
+										loading={busyTask === 'meta'}
+										onPress={handleSaveMeta}
 									/>
 								</View>
 							</View>
@@ -251,13 +374,19 @@ function ProfileEditorSheetContent({
 							<TableRow
 								icon={<TableRowAssetIcon name="PencilIcon" />}
 								label={
-									profile.label ? `Tag: ${profile.label}` : 'Add Custom Tag'
+									profile.label ? `Tag: ${profile.label}` : 'Tag & Private Note'
 								}
-								subLabel="Label this profile for fast recognition"
+								subLabel={
+									profile.memo
+										? profile.memo
+										: 'Set a colored tag or private note'
+								}
 								arrow
 								onPress={() => {
 									setLabelDraft(profile.label ?? '')
-									setEditingLabel(true)
+									setColorDraft(profile.labelColor ?? 'slate')
+									setMemoDraft(profile.memo ?? '')
+									setEditingMeta(true)
 								}}
 							/>
 						)}
@@ -289,6 +418,7 @@ function ProfileEditorSheetContent({
 					</TableRowGroup>
 
 					<TableRowGroup title="CREDENTIALS">
+						{profile.health === 'invalid' && signInRefreshRow}
 						<TableRow
 							icon={<TableRowAssetIcon name="RetryIcon" />}
 							label={
@@ -300,10 +430,11 @@ function ProfileEditorSheetContent({
 							disabled={busyTask !== null}
 							onPress={handleVerify}
 						/>
+						{profile.health !== 'invalid' && signInRefreshRow}
 						<TableRow
 							icon={<TableRowAssetIcon name="ShieldUserIcon" />}
 							label="Replace Token"
-							subLabel="Update an expired token without losing tag or order"
+							subLabel="Paste a new token without losing tag, note, or order"
 							arrow
 							disabled={busyTask !== null}
 							onPress={() =>
@@ -313,6 +444,13 @@ function ProfileEditorSheetContent({
 									titleOverride: `Refresh @${profile.username}`,
 								})
 							}
+						/>
+						<TableRow
+							icon={<TableRowAssetIcon name="CopyIcon" />}
+							label="Copy User ID"
+							subLabel={profile.id}
+							disabled={busyTask !== null}
+							onPress={handleCopyUserId}
 						/>
 						{config.allowRawTokenAccess && (
 							<TableRow
