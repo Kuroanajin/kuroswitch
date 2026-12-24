@@ -57,32 +57,6 @@ export const DefaultConfig: KuroSwitchConfig = {
 	allowRawTokenAccess: false,
 }
 
-export interface MfaChallenge {
-	ticket: string
-	totp: boolean
-	sms: boolean
-	backup: boolean
-}
-
-export type MfaChannel = 'totp' | 'sms' | 'backup'
-
-export type SignInOutcome =
-	| {
-			status: 'success'
-			profile: Profile
-			updated: boolean
-			message: string
-	  }
-	| {
-			status: 'mfa'
-			challenge: MfaChallenge
-			message: string
-	  }
-	| {
-			status: 'error'
-			message: string
-	  }
-
 export interface ProfileMutationResult {
 	success: boolean
 	updated?: boolean

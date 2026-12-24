@@ -5,9 +5,7 @@ import {
 	isLocalResetPlaceholder,
 	resetLocalSession,
 	scheduleReloadAfterSwitch,
-	signInWithPassword,
 	switchToToken,
-	verifyMfaChallenge,
 	verifyToken,
 } from './gateway'
 import { clearDiskMirror, writeDiskMirror } from './mirror'
@@ -29,11 +27,9 @@ import type {
 	EncryptedVaultEnvelope,
 	ImportSummary,
 	KuroSwitchConfig,
-	MfaChannel,
 	PlainVaultEnvelope,
 	Profile,
 	ProfileMutationResult,
-	SignInOutcome,
 } from './schema'
 
 export { detectBackupFormat, formatProfileName }
@@ -200,52 +196,6 @@ export async function saveProfileByToken(
 			? `Updated token for @${profile.username}.`
 			: `Added @${profile.username} to KuroSwitch.`,
 	}
-}
-
-export async function signInAndSaveProfile(
-	storage: JsonStorage<KuroSwitchConfig>,
-	pluginId: string,
-	login: string,
-	password: string,
-	label?: string,
-): Promise<SignInOutcome> {
-	const res = await signInWithPassword(login, password)
-	if (res.status === 'error') {
-		return { status: 'error', message: res.message }
-	}
-	if (res.status === 'mfa') {
-		return {
-			status: 'mfa',
-			challenge: res.challenge,
-			message: 'Two-factor verification required.',
-		}
-	}
-
-	const saved = await saveProfileByToken(storage, pluginId, res.token, label)
-	if (!saved.success || !saved.profile) {
-		return { status: 'error', message: saved.message }
-	}
-	return {
-		status: 'success',
-		profile: saved.profile,
-		updated: Boolean(saved.updated),
-		message: saved.message,
-	}
-}
-
-export async function completeMfaAndSaveProfile(
-	storage: JsonStorage<KuroSwitchConfig>,
-	pluginId: string,
-	channel: MfaChannel,
-	ticket: string,
-	code: string,
-	label?: string,
-): Promise<ProfileMutationResult> {
-	const res = await verifyMfaChallenge(channel, ticket, code)
-	if (res.status === 'error') {
-		return { success: false, message: res.message }
-	}
-	return saveProfileByToken(storage, pluginId, res.token, label)
 }
 
 export async function activateProfile(
@@ -647,6 +597,35 @@ export type StartupAutoCaptureOutcome =
 	| { action: 'restored'; profile: Profile }
 
 /**
+ * Cancels a pending Sign Up / Native Login flow and switches immediately
+ * back into the previously active saved profile.
+ */
+export async function restorePreviousProfile(
+	storage: JsonStorage<KuroSwitchConfig>,
+): Promise<{ restored: boolean; profile?: Profile }> {
+	if (autoCaptureInFlight) return { restored: false }
+	const config = await ensureConfigLoaded(storage)
+	const previousId = config.pendingCaptureExcludeId
+	const previousProfile = previousId ? config.profiles[previousId] : undefined
+
+	if (!previousProfile?.token) {
+		await cancelAutoCapture(storage)
+		return { restored: false }
+	}
+
+	autoCaptureInFlight = true
+	try {
+		const ok = await switchToToken(previousProfile.token, true)
+		await cancelAutoCapture(storage)
+		return ok
+			? { restored: true, profile: previousProfile }
+			: { restored: false }
+	} finally {
+		autoCaptureInFlight = false
+	}
+}
+
+/**
  * Runs on app startup:
  * - If the user finished signing up / logging in and Discord restarted into the
  *   new account, auto-captures and saves it.
@@ -678,24 +657,11 @@ export async function handleStartupAutoCapture(
 		return { action: 'none' }
 	}
 
-	const previousId = config.pendingCaptureExcludeId
-	const previousProfile = previousId ? config.profiles[previousId] : undefined
-	if (!previousProfile?.token) {
-		await cancelAutoCapture(storage)
-		return { action: 'none' }
+	const res = await restorePreviousProfile(storage)
+	if (res.restored && res.profile) {
+		return { action: 'restored', profile: res.profile }
 	}
-
-	autoCaptureInFlight = true
-	try {
-		const restored = await switchToToken(previousProfile.token, true)
-		await cancelAutoCapture(storage)
-		if (restored) {
-			return { action: 'restored', profile: previousProfile }
-		}
-		return { action: 'none' }
-	} finally {
-		autoCaptureInFlight = false
-	}
+	return { action: 'none' }
 }
 
 export async function buildBackupJson(

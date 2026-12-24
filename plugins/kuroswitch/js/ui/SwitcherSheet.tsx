@@ -2,7 +2,7 @@ import { getAssetIdByName } from '@valenced/assets'
 import SearchInput from '@valenced/components/SearchInput'
 import { ActionSheetActionCreators } from '@valenced/discord/actions'
 import { Design } from '@valenced/discord/design'
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { ScrollView, View } from 'react-native'
 import { getActiveUser } from '../core/gateway'
 import {
@@ -46,6 +46,12 @@ interface SwitcherSheetProps {
 function SwitcherSheetContent({ storage, pluginId }: SwitcherSheetProps) {
 	storage.use()
 	useDiscordStores()
+
+	useEffect(() => {
+		if (!storage.loaded) {
+			void storage.get()
+		}
+	}, [storage])
 
 	const [switchingId, setSwitchingId] = useState<string | null>(null)
 	const [capturing, setCapturing] = useState(false)
@@ -213,7 +219,7 @@ function SwitcherSheetContent({ storage, pluginId }: SwitcherSheetProps) {
 						{!isActiveSaved && activeUser && (
 							<Button
 								variant="secondary"
-								text={capturing ? 'Saving...' : 'Capture Active'}
+								text={capturing ? 'Saving...' : 'Save Current'}
 								style={{ flex: 1 }}
 								loading={capturing}
 								disabled={capturing || switchingId !== null}
@@ -222,7 +228,7 @@ function SwitcherSheetContent({ storage, pluginId }: SwitcherSheetProps) {
 						)}
 						<Button
 							variant="primary"
-							text="+ Add Profile"
+							text="Add Account"
 							style={{ flex: 1 }}
 							disabled={switchingId !== null}
 							onPress={() => openAddProfileSheet(storage, pluginId)}

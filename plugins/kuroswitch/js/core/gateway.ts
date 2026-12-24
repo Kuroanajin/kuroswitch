@@ -3,7 +3,6 @@ import { getModules, lookupModule } from '@valenced/modules/finders'
 import { withProps } from '@valenced/modules/finders/filters'
 import { reloadApp } from '@valenced/modules/native/app'
 import type { DiscordModules } from '@valenced/discord/types'
-import type { MfaChallenge, MfaChannel } from './schema'
 
 const API_BASE = 'https://discord.com/api/v9'
 const LOCAL_RESET_PLACEHOLDER =
@@ -43,11 +42,6 @@ export type TokenVerifyResult =
 	| { status: 'valid'; user: VerifiedDiscordUser }
 	| { status: 'invalid'; message: string }
 	| { status: 'ratelimited'; retryAfterMs: number; message: string }
-	| { status: 'error'; message: string }
-
-export type PasswordSignInResponse =
-	| { status: 'token'; token: string }
-	| { status: 'mfa'; challenge: MfaChallenge }
 	| { status: 'error'; message: string }
 
 let cachedTokenMod: TokenStoreModule | undefined
@@ -334,172 +328,6 @@ export async function verifyToken(
 		return {
 			status: 'error',
 			message: `Network error: ${error instanceof Error ? error.message : String(error)}`,
-		}
-	}
-}
-
-function extractApiError(
-	data: Record<string, unknown>,
-	fallback: string,
-): string {
-	if (data.errors && typeof data.errors === 'object') {
-		const collected: string[] = []
-		const walk = (prefix: string, node: unknown) => {
-			if (!node || typeof node !== 'object') return
-			const record = node as Record<string, unknown>
-			if (Array.isArray(record._errors)) {
-				for (const entry of record._errors) {
-					const msg = (entry as { message?: unknown })?.message
-					if (typeof msg === 'string' && msg) {
-						collected.push(prefix ? `${prefix}: ${msg}` : msg)
-					}
-				}
-			}
-			for (const [key, value] of Object.entries(record)) {
-				if (key === '_errors') continue
-				walk(prefix ? `${prefix}.${key}` : key, value)
-			}
-		}
-		walk('', data.errors)
-		if (collected.length > 0) return collected.join(' | ')
-	}
-	if (typeof data.message === 'string' && data.message) {
-		return data.message
-	}
-	return fallback
-}
-
-export async function signInWithPassword(
-	login: string,
-	password: string,
-): Promise<PasswordSignInResponse> {
-	const cleanLogin = login.trim()
-	const cleanPassword = password.trim()
-	if (!cleanLogin || !cleanPassword) {
-		return { status: 'error', message: 'Enter both email/phone and password.' }
-	}
-
-	try {
-		const res = await fetch(`${API_BASE}/auth/login`, {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({
-				login: cleanLogin,
-				password: cleanPassword,
-				undelete: false,
-				login_source: null,
-				gift_code_sku_id: null,
-			}),
-		})
-
-		const data = (await res.json().catch(() => ({}))) as Record<string, unknown>
-
-		if (typeof data.token === 'string' && data.token) {
-			return { status: 'token', token: data.token }
-		}
-
-		if (data.mfa && typeof data.ticket === 'string' && data.ticket) {
-			return {
-				status: 'mfa',
-				challenge: {
-					ticket: data.ticket,
-					totp: data.totp !== false,
-					sms: Boolean(data.sms),
-					backup: data.backup !== false,
-				},
-			}
-		}
-
-		if (data.captcha_key || data.captcha_sitekey) {
-			return {
-				status: 'error',
-				message:
-					'Discord required a CAPTCHA. Sign in normally and tap "Capture Active Session", or add by token.',
-			}
-		}
-
-		return {
-			status: 'error',
-			message: extractApiError(
-				data,
-				'Sign-in failed. Verify your credentials.',
-			),
-		}
-	} catch (error) {
-		return {
-			status: 'error',
-			message: `Sign-in failed: ${error instanceof Error ? error.message : String(error)}`,
-		}
-	}
-}
-
-export async function verifyMfaChallenge(
-	channel: MfaChannel,
-	ticket: string,
-	rawCode: string,
-): Promise<
-	{ status: 'token'; token: string } | { status: 'error'; message: string }
-> {
-	const code =
-		channel === 'backup'
-			? rawCode.trim().replace(/[\s-]+/g, '')
-			: rawCode.trim().replace(/\s+/g, '')
-
-	if (!code) {
-		return { status: 'error', message: 'Enter your verification code.' }
-	}
-
-	try {
-		const res = await fetch(`${API_BASE}/auth/mfa/${channel}`, {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({
-				code,
-				ticket,
-				login_source: null,
-				gift_code_sku_id: null,
-			}),
-		})
-
-		const data = (await res.json().catch(() => ({}))) as Record<string, unknown>
-		if (res.ok && typeof data.token === 'string' && data.token) {
-			return { status: 'token', token: data.token }
-		}
-
-		return {
-			status: 'error',
-			message: extractApiError(data, 'Invalid or expired 2FA code.'),
-		}
-	} catch (error) {
-		return {
-			status: 'error',
-			message: `2FA verification failed: ${error instanceof Error ? error.message : String(error)}`,
-		}
-	}
-}
-
-export async function requestSmsMfa(
-	ticket: string,
-): Promise<{ success: boolean; message: string }> {
-	try {
-		const res = await fetch(`${API_BASE}/auth/mfa/sms/send`, {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ ticket }),
-		})
-		const data = (await res.json().catch(() => ({}))) as Record<string, unknown>
-		if (res.ok) {
-			const phone = typeof data.phone === 'string' ? ` (${data.phone})` : ''
-			return { success: true, message: `SMS code sent${phone}.` }
-		}
-		return {
-			success: false,
-			message: extractApiError(data, 'Could not send SMS code.'),
-		}
-	} catch (error) {
-		return {
-			success: false,
-			message: `SMS request failed: ${error instanceof Error ? error.message : String(error)}`,
 		}
 	}
 }

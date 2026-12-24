@@ -4,23 +4,23 @@ import { Design } from '@valenced/discord/design'
 import { Clipboard } from '@valenced/externals/react-native-clipboard'
 import { useState } from 'react'
 import { ScrollView, View } from 'react-native'
-import { getActiveUser, requestSmsMfa } from '../core/gateway'
+import { getActiveUser } from '../core/gateway'
 import {
 	captureActiveProfile,
-	completeMfaAndSaveProfile,
+	readConfig,
 	saveProfileByToken,
-	signInAndSaveProfile,
 	startNativeAuthAutoCapture,
 } from '../core/profiles'
 import { confirmDialog, notify } from './feedback'
-import { SheetCloseButton, StatusBanner } from './ProfileBadge'
+import { ProfileAvatar, SheetCloseButton, StatusBanner } from './ProfileBadge'
 import type { JsonStorage } from '@valenced/json-storage'
-import type { KuroSwitchConfig, MfaChallenge, MfaChannel } from '../core/schema'
+import type { KuroSwitchConfig } from '../core/schema'
 
 const {
 	ActionSheet,
 	BottomSheetTitleHeader,
 	Button,
+	Card,
 	Stack,
 	TableRow,
 	TableRowGroup,
@@ -30,7 +30,7 @@ const {
 
 const SHEET_KEY = 'kuroswitch-add-profile'
 
-export type AddProfileStage = 'menu' | 'password' | 'mfa' | 'token'
+export type AddProfileStage = 'menu' | 'token'
 
 interface AddProfileSheetProps {
 	storage: JsonStorage<KuroSwitchConfig>
@@ -47,21 +47,22 @@ function AddProfileSheetContent({
 	initialLabel = '',
 	titleOverride,
 }: AddProfileSheetProps) {
+	storage.use()
+
 	const [stage, setStage] = useState<AddProfileStage>(initialStage)
-	const [login, setLogin] = useState('')
-	const [password, setPassword] = useState('')
 	const [token, setToken] = useState('')
 	const [label, setLabel] = useState(initialLabel)
-	const [challenge, setChallenge] = useState<MfaChallenge | null>(null)
-	const [mfaChannel, setMfaChannel] = useState<MfaChannel>('totp')
-	const [mfaCode, setMfaCode] = useState('')
 	const [error, setError] = useState<string | null>(null)
-	const [notice, setNotice] = useState<string | null>(null)
 	const [busy, setBusy] = useState(false)
 
+	const config = readConfig(storage)
 	const activeUser = getActiveUser()
+	const isActiveSaved = Boolean(
+		activeUser?.id && config.profiles[activeUser.id]?.token,
+	)
 
 	const close = () => {
+		setToken('')
 		ActionSheetActionCreators.hideActionSheet(SHEET_KEY)
 	}
 
@@ -72,78 +73,6 @@ function AddProfileSheetContent({
 		setBusy(false)
 		if (res.success) {
 			notify('KUROSWITCH_CAPTURED', res.message, 'success', 'CircleCheckIcon')
-			close()
-		} else {
-			setError(res.message)
-		}
-	}
-
-	const handlePasswordSignIn = async () => {
-		setBusy(true)
-		setError(null)
-		setNotice(null)
-		const outcome = await signInAndSaveProfile(
-			storage,
-			pluginId,
-			login,
-			password,
-			label,
-		)
-		setBusy(false)
-
-		if (outcome.status === 'success') {
-			notify('KUROSWITCH_ADDED', outcome.message, 'success', 'CircleCheckIcon')
-			close()
-			return
-		}
-
-		if (outcome.status === 'mfa') {
-			setChallenge(outcome.challenge)
-			setMfaChannel(
-				outcome.challenge.totp
-					? 'totp'
-					: outcome.challenge.sms
-						? 'sms'
-						: 'backup',
-			)
-			setMfaCode('')
-			setStage('mfa')
-			return
-		}
-
-		setError(outcome.message)
-	}
-
-	const handleRequestSms = async () => {
-		if (!challenge) return
-		setBusy(true)
-		setError(null)
-		setNotice(null)
-		const res = await requestSmsMfa(challenge.ticket)
-		setBusy(false)
-		if (res.success) {
-			setNotice(res.message)
-		} else {
-			setError(res.message)
-		}
-	}
-
-	const handleVerifyMfa = async () => {
-		if (!challenge) return
-		setBusy(true)
-		setError(null)
-		const res = await completeMfaAndSaveProfile(
-			storage,
-			pluginId,
-			mfaChannel,
-			challenge.ticket,
-			mfaCode,
-			label,
-		)
-		setBusy(false)
-
-		if (res.success) {
-			notify('KUROSWITCH_ADDED', res.message, 'success', 'CircleCheckIcon')
 			close()
 		} else {
 			setError(res.message)
@@ -178,26 +107,27 @@ function AddProfileSheetContent({
 		}
 	}
 
-	const handleNativeSignUpOrLogin = () => {
-		const returnHint = activeUser
-			? `If you close and reopen Discord without finishing, KuroSwitch will automatically log you back into @${activeUser.username}.`
-			: 'If you close and reopen Discord without finishing, KuroSwitch will restore your previous account automatically.'
+	const handleSignInOrSignUp = () => {
+		const backLabel = activeUser
+			? `← Back to @${activeUser.username}`
+			: '← Back'
 
 		confirmDialog({
-			key: 'kuroswitch-native-signup-add',
-			title: 'Sign Up / Native Login + Auto-Add',
-			message: `KuroSwitch will save your current account first, then open Discord’s official Register / Login screen and auto-add the new account when you finish.\n\n${returnHint}`,
+			key: 'kuroswitch-native-auth',
+			title: 'Sign In / Sign Up',
+			message: `Your current account is saved first, then Discord’s official Sign In / Register screen opens and saves the new account automatically.\n\nTap "${backLabel}" at the top of the screen any time if you change your mind.`,
 			confirmLabel: 'Continue',
 			onConfirm: async () => {
 				setBusy(true)
 				setError(null)
+				setToken('')
 				ActionSheetActionCreators.hideAllActionSheets()
 				const res = await startNativeAuthAutoCapture(storage, pluginId)
 				setBusy(false)
 				if (res.success) {
 					notify(
 						'KUROSWITCH_ARMED_CAPTURE',
-						'Current account saved — finish Sign Up/Login or reopen Discord to return.',
+						'Current session saved — tap the top pill any time to return.',
 						'default',
 						'UserPlusIcon',
 					)
@@ -214,20 +144,16 @@ function AddProfileSheetContent({
 	}
 
 	const headerTitle =
-		titleOverride ??
-		(stage === 'mfa'
-			? 'Two-Factor Verification'
-			: stage === 'password'
-				? 'Sign In'
-				: stage === 'token'
-					? 'Add or Refresh Token'
-					: 'Add Profile')
+		titleOverride ?? (stage === 'token' ? 'Use Token' : 'Add Account')
+	const headerSubtitle =
+		stage === 'menu' ? 'Sign in, create an account, or use a token' : undefined
 
 	return (
 		<ActionSheet
 			header={
 				<BottomSheetTitleHeader
 					title={headerTitle}
+					subtitle={headerSubtitle}
 					trailing={<SheetCloseButton onPress={close} />}
 				/>
 			}
@@ -239,213 +165,73 @@ function AddProfileSheetContent({
 			>
 				<Stack spacing={16}>
 					{error ? <StatusBanner kind="error" message={error} /> : null}
-					{notice ? <StatusBanner kind="success" message={notice} /> : null}
 
 					{stage === 'menu' && (
 						<>
-							<TableRowGroup title="ACTIVE SESSION">
-								<TableRow
-									icon={<TableRowAssetIcon name="UserCircleIcon" />}
-									label="Capture / Refresh Active Session"
-									subLabel={
-										activeUser
-											? `Store or update @${activeUser.username}'s current token`
-											: 'Save the currently signed-in account'
-									}
-									disabled={busy}
-									arrow
-									onPress={handleCaptureActive}
-								/>
-							</TableRowGroup>
+							{activeUser && (
+								<Card
+									variant="secondary"
+									border="subtle"
+									style={{ padding: 12 }}
+								>
+									<View
+										style={{
+											flexDirection: 'row',
+											alignItems: 'center',
+											gap: 12,
+										}}
+									>
+										<ProfileAvatar
+											id={activeUser.id}
+											avatar={activeUser.avatar}
+											discriminator={activeUser.discriminator}
+											size={38}
+											isActive
+										/>
+										<View style={{ flex: 1 }}>
+											<Text variant="heading-sm/semibold" color="text-strong">
+												{activeUser.globalName || activeUser.username}
+											</Text>
+											<Text variant="body-xs/medium" color="text-muted">
+												{isActiveSaved
+													? `@${activeUser.username} • Saved`
+													: `@${activeUser.username} • Current session`}
+											</Text>
+										</View>
+										<Button
+											size="sm"
+											variant={isActiveSaved ? 'secondary' : 'primary'}
+											text={
+												busy ? 'Saving...' : isActiveSaved ? 'Update' : 'Save'
+											}
+											loading={busy}
+											disabled={busy}
+											onPress={handleCaptureActive}
+										/>
+									</View>
+								</Card>
+							)}
 
-							<TableRowGroup title="ADD PROFILE">
-								<TableRow
-									icon={<TableRowAssetIcon name="PlusMediumIcon" />}
-									label="Sign Up / Native Login + Auto-Add"
-									subLabel="Opens Discord's official Register / Login screen and saves the new account automatically"
-									disabled={busy}
-									arrow
-									onPress={handleNativeSignUpOrLogin}
-								/>
+							<TableRowGroup title="ADD ACCOUNT">
 								<TableRow
 									icon={<TableRowAssetIcon name="UserPlusIcon" />}
-									label="Email & Password"
-									subLabel="Direct sign-in with 2FA support (Authenticator, SMS, Backup Codes)"
+									label="Sign In / Sign Up"
+									subLabel="Sign in (with 2FA/CAPTCHA) or create an account via Discord & auto-save"
+									disabled={busy}
 									arrow
-									onPress={() => {
-										setError(null)
-										setNotice(null)
-										setStage('password')
-									}}
+									onPress={handleSignInOrSignUp}
 								/>
 								<TableRow
 									icon={<TableRowAssetIcon name="ShieldUserIcon" />}
-									label="User or Bot Token"
-									subLabel="Verify and store a raw token directly"
+									label="Use Token"
+									subLabel="Add a Discord user or bot token directly"
 									arrow
 									onPress={() => {
 										setError(null)
-										setNotice(null)
 										setStage('token')
 									}}
 								/>
 							</TableRowGroup>
-						</>
-					)}
-
-					{stage === 'password' && (
-						<>
-							{error?.includes('CAPTCHA') ? (
-								<Button
-									size="sm"
-									variant="secondary"
-									text="Continue with Native Login + Auto-Add"
-									disabled={busy}
-									onPress={handleNativeSignUpOrLogin}
-								/>
-							) : null}
-
-							<Stack spacing={12}>
-								<TextInput
-									label="Email or Phone"
-									value={login}
-									onChange={setLogin}
-									placeholder="name@example.com"
-									editable={!busy}
-								/>
-								<TextInput
-									label="Password"
-									value={password}
-									onChange={setPassword}
-									placeholder="••••••••••••"
-									secureTextEntry
-									editable={!busy}
-								/>
-								<TextInput
-									label="Tag / Label (Optional)"
-									value={label}
-									onChange={setLabel}
-									placeholder="e.g. Main, Gaming, Dev"
-									editable={!busy}
-								/>
-							</Stack>
-
-							<View style={{ flexDirection: 'row', gap: 10 }}>
-								<Button
-									variant="secondary"
-									text="Back"
-									style={{ flex: 1 }}
-									disabled={busy}
-									onPress={() => {
-										setError(null)
-										setStage('menu')
-									}}
-								/>
-								<Button
-									variant="primary"
-									text={busy ? 'Signing in...' : 'Continue'}
-									style={{ flex: 2 }}
-									loading={busy}
-									disabled={busy || !login.trim() || !password.trim()}
-									onPress={handlePasswordSignIn}
-								/>
-							</View>
-						</>
-					)}
-
-					{stage === 'mfa' && challenge && (
-						<>
-							<Text variant="body-sm/normal" color="text-muted">
-								Select a 2FA method and enter your verification code.
-							</Text>
-
-							<View style={{ flexDirection: 'row', gap: 8 }}>
-								{challenge.totp && (
-									<Button
-										size="sm"
-										variant={mfaChannel === 'totp' ? 'primary' : 'secondary'}
-										text="Authenticator"
-										style={{ flex: 1 }}
-										disabled={busy}
-										onPress={() => {
-											setMfaChannel('totp')
-											setError(null)
-										}}
-									/>
-								)}
-								{challenge.sms && (
-									<Button
-										size="sm"
-										variant={mfaChannel === 'sms' ? 'primary' : 'secondary'}
-										text="SMS"
-										style={{ flex: 1 }}
-										disabled={busy}
-										onPress={() => {
-											setMfaChannel('sms')
-											setError(null)
-										}}
-									/>
-								)}
-								{challenge.backup && (
-									<Button
-										size="sm"
-										variant={mfaChannel === 'backup' ? 'primary' : 'secondary'}
-										text="Backup"
-										style={{ flex: 1 }}
-										disabled={busy}
-										onPress={() => {
-											setMfaChannel('backup')
-											setError(null)
-										}}
-									/>
-								)}
-							</View>
-
-							{mfaChannel === 'sms' && (
-								<Button
-									size="sm"
-									variant="secondary"
-									text="Send SMS Code"
-									disabled={busy}
-									onPress={handleRequestSms}
-								/>
-							)}
-
-							<TextInput
-								label={
-									mfaChannel === 'backup'
-										? '8-Character Backup Code'
-										: mfaChannel === 'sms'
-											? 'SMS Code'
-											: '6-Digit Authenticator Code'
-								}
-								value={mfaCode}
-								onChange={setMfaCode}
-								placeholder={mfaChannel === 'backup' ? 'abcd-efgh' : '123456'}
-								editable={!busy}
-							/>
-
-							<View style={{ flexDirection: 'row', gap: 10 }}>
-								<Button
-									variant="secondary"
-									text="Back"
-									style={{ flex: 1 }}
-									disabled={busy}
-									onPress={() => {
-										setError(null)
-										setNotice(null)
-										setStage('password')
-									}}
-								/>
-								<Button
-									variant="primary"
-									text={busy ? 'Verifying...' : 'Verify'}
-									style={{ flex: 2 }}
-									loading={busy}
-									disabled={busy || !mfaCode.trim()}
-									onPress={handleVerifyMfa}
-								/>
-							</View>
 						</>
 					)}
 
@@ -468,7 +254,7 @@ function AddProfileSheetContent({
 									onPress={handlePasteClipboard}
 								/>
 								<TextInput
-									label="Tag / Label (Optional)"
+									label="Tag (Optional)"
 									value={label}
 									onChange={setLabel}
 									placeholder="e.g. Main, Alt, Bot"
@@ -485,13 +271,14 @@ function AddProfileSheetContent({
 										disabled={busy}
 										onPress={() => {
 											setError(null)
+											setToken('')
 											setStage('menu')
 										}}
 									/>
 								)}
 								<Button
 									variant="primary"
-									text={busy ? 'Verifying...' : 'Save Profile'}
+									text={busy ? 'Checking...' : 'Save Account'}
 									style={{ flex: 2 }}
 									loading={busy}
 									disabled={busy || !token.trim()}

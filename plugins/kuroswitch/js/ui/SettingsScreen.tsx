@@ -58,10 +58,13 @@ export default function SettingsScreen({
 	const unmountedRef = useRef(false)
 	useEffect(() => {
 		unmountedRef.current = false
+		if (!storage.loaded) {
+			void storage.get()
+		}
 		return () => {
 			unmountedRef.current = true
 		}
-	}, [])
+	}, [storage])
 
 	const filteredProfiles = useMemo(() => {
 		const term = search.trim().toLowerCase()
@@ -179,11 +182,7 @@ export default function SettingsScreen({
 									size="sm"
 									variant="secondary"
 									text={
-										capturing
-											? 'Saving...'
-											: isActiveSaved
-												? 'Refresh'
-												: 'Capture'
+										capturing ? 'Saving...' : isActiveSaved ? 'Refresh' : 'Save'
 									}
 									style={{ flex: 1 }}
 									loading={capturing}
@@ -193,7 +192,7 @@ export default function SettingsScreen({
 								<Button
 									size="sm"
 									variant="secondary"
-									text="+ Add"
+									text="Add"
 									style={{ flex: 1 }}
 									onPress={() => openAddProfileSheet(storage, pluginId)}
 								/>
@@ -202,11 +201,11 @@ export default function SettingsScreen({
 					</Card>
 
 					{config.pendingAutoCapture && (
-						<TableRowGroup title="AUTO-ADD ARMED">
+						<TableRowGroup title="SIGN-UP ACTIVE">
 							<TableRow
 								icon={<TableRowAssetIcon name="UserPlusIcon" />}
-								label="Waiting for New Sign-Up / Login"
-								subLabel="The next new account signed into Discord will be added automatically"
+								label="Auto-Add Armed"
+								subLabel="Next new account will be saved automatically"
 								trailing={
 									<Button
 										size="sm"
@@ -291,11 +290,11 @@ export default function SettingsScreen({
 						)}
 					</TableRowGroup>
 
-					<TableRowGroup title="TRIGGERS">
+					<TableRowGroup title="SHORTCUTS">
 						<TableSwitchRow
 							icon={<TableRowAssetIcon name="GroupIcon" />}
-							label="YouBar Shortcut"
-							subLabel="Tap to open KuroSwitch • Long-press to Quick Flip to last profile"
+							label="YouBar Button"
+							subLabel="Tap to switch • Hold to Quick Flip"
 							value={config.youBarShortcut}
 							onValueChange={value => {
 								void setConfigFlag(storage, pluginId, 'youBarShortcut', value)
@@ -304,8 +303,8 @@ export default function SettingsScreen({
 						/>
 						<TableSwitchRow
 							icon={<TableRowAssetIcon name="ArrowsUpDownIcon" />}
-							label="Hold Profile Tab for KuroSwitch"
-							subLabel="Long-pressing the bottom You tab opens KuroSwitch"
+							label="Hold Profile Tab"
+							subLabel="Long-press the You tab to open KuroSwitch"
 							value={config.holdProfileTabForKuroSwitch}
 							onValueChange={value => {
 								void setConfigFlag(
@@ -318,8 +317,8 @@ export default function SettingsScreen({
 						/>
 						<TableSwitchRow
 							icon={<TableRowAssetIcon name="AtIcon" />}
-							label="Prefer @username"
-							subLabel="Show @username instead of global display name in lists"
+							label="Show @username"
+							subLabel="Use handles instead of display names"
 							value={config.preferUsername}
 							onValueChange={value => {
 								void setConfigFlag(storage, pluginId, 'preferUsername', value)
@@ -327,11 +326,11 @@ export default function SettingsScreen({
 						/>
 					</TableRowGroup>
 
-					<TableRowGroup title="SECURITY & VAULT">
+					<TableRowGroup title="PRIVACY & SESSION">
 						<TableSwitchRow
 							icon={<TableRowAssetIcon name="RetryIcon" />}
-							label="Clean Reload on Switch"
-							subLabel="Reloads the app after switching to clear in-memory caches and UI state"
+							label="Clean Reload"
+							subLabel="Reload Discord after switching to clear RAM state"
 							value={config.cleanReloadOnSwitch}
 							onValueChange={value => {
 								void setConfigFlag(
@@ -344,8 +343,8 @@ export default function SettingsScreen({
 						/>
 						<TableSwitchRow
 							icon={<TableRowAssetIcon name="ArrowsUpDownIcon" />}
-							label="Remember Last Profile"
-							subLabel="Saves the previous profile ID locally for YouBar Quick Flip"
+							label="Quick Flip History"
+							subLabel="Remember last profile for YouBar long-press"
 							value={config.rememberLastProfile}
 							onValueChange={value => {
 								void setConfigFlag(
@@ -358,8 +357,8 @@ export default function SettingsScreen({
 						/>
 						<TableSwitchRow
 							icon={<TableRowAssetIcon name="BellSlashIcon" />}
-							label="Isolate Active Notifications"
-							subLabel="Filters out in-app notifications from non-active accounts"
+							label="Isolate Notifications"
+							subLabel="Hide in-app alerts from other accounts"
 							value={config.isolateNotifications}
 							onValueChange={value => {
 								void setConfigFlag(
@@ -372,8 +371,8 @@ export default function SettingsScreen({
 						/>
 						<TableSwitchRow
 							icon={<TableRowAssetIcon name="FileIcon" />}
-							label="Local Disk Mirror"
-							subLabel="Mirrors profiles to plugin storage to survive settings resets"
+							label="Disk Backup Vault"
+							subLabel="Mirror saved accounts to local plugin storage"
 							value={config.diskMirror}
 							onValueChange={value => {
 								void setConfigFlag(storage, pluginId, 'diskMirror', value)
@@ -381,8 +380,8 @@ export default function SettingsScreen({
 						/>
 						<TableSwitchRow
 							icon={<TableRowAssetIcon name="WarningIcon" />}
-							label="Confirm Profile Removal"
-							subLabel="Prompt before deleting a profile from KuroSwitch"
+							label="Confirm Removal"
+							subLabel="Ask before deleting a saved account"
 							value={config.confirmRemoval}
 							onValueChange={value => {
 								void setConfigFlag(storage, pluginId, 'confirmRemoval', value)
@@ -390,8 +389,8 @@ export default function SettingsScreen({
 						/>
 						<TableSwitchRow
 							icon={<TableRowAssetIcon name="ShieldUserIcon" />}
-							label="Allow Raw Token Access"
-							subLabel="Enables copying raw tokens and unencrypted JSON export"
+							label="Raw Token Access"
+							subLabel="Allow copying tokens & plaintext exports"
 							value={config.allowRawTokenAccess}
 							onValueChange={value => {
 								void setConfigFlag(
@@ -404,18 +403,18 @@ export default function SettingsScreen({
 						/>
 					</TableRowGroup>
 
-					<TableRowGroup title="PORTABILITY & SESSION">
+					<TableRowGroup title="BACKUP & RESET">
 						<TableRow
 							icon={<TableRowAssetIcon name="CopyIcon" />}
-							label="Encrypted Backup & Restore"
-							subLabel="Export or restore password-encrypted backups via clipboard"
+							label="Encrypted Backup"
+							subLabel="Export or restore with password protection"
 							arrow
 							onPress={() => openBackupSheet(storage, pluginId, 'export')}
 						/>
 						<TableRow
 							icon={<TableRowAssetIcon variant="danger" name="DoorExitIcon" />}
-							label="Reset Active Session"
-							subLabel="Drops the current local session while keeping saved tokens valid"
+							label="Reset Session"
+							subLabel="Drop active session while keeping tokens valid"
 							variant="danger"
 							arrow
 							onPress={handleResetSession}

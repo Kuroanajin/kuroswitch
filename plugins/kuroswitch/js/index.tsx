@@ -4,6 +4,7 @@ import { DefaultConfig } from './core/schema'
 import { attachAutoCapture } from './integrations/autoCapture'
 import { attachNotificationIsolation } from './integrations/notifications'
 import { attachProfileTabTrigger } from './integrations/profileTab'
+import { attachReturnOverlay } from './integrations/returnOverlay'
 import { attachYouBarShortcut } from './integrations/youbar'
 import { notify } from './ui/feedback'
 import SettingsScreen from './ui/SettingsScreen'
@@ -49,6 +50,7 @@ export default plugin<{ jsonStorage: KuroSwitchConfig }>({
 
 		cleanup(
 			attachNotificationIsolation(jsonStorage),
+			attachReturnOverlay(jsonStorage),
 			attachAutoCapture(jsonStorage, pluginId, {
 				onCaptured: profile => {
 					notify(

@@ -2,7 +2,7 @@
 
 A standalone, JS-only multi-account manager plugin for **[Valenced](https://github.com/Valenced/valenced)** (Android & iOS).
 
-KuroSwitch manages your saved Discord profiles independently without touching Discord's native `MultiAccountStore`, giving you fast switching from the YouBar or Profile tab, full 2FA sign-in, token health checks, clean session reloads, and password-encrypted backups.
+KuroSwitch manages your saved Discord profiles independently without touching Discord's native `MultiAccountStore`, giving you fast switching from the YouBar or Profile tab, unified Sign In / Sign Up with auto-save and a floating return pill, token health checks, clean session reloads, and password-encrypted backups.
 
 ---
 
@@ -10,11 +10,10 @@ KuroSwitch manages your saved Discord profiles independently without touching Di
 
 - **YouBar Shortcut & Quick Flip**: Tap the YouBar icon to open KuroSwitch, or **long-press** it to flip directly back to your previous profile.
 - **Profile Tab Trigger**: Long-press the bottom You/Profile tab to open KuroSwitch (toggleable in Settings).
-- **Flexible Sign-In & Sign-Up**:
-  - **Sign Up / Native Login + Auto-Add**: Saves your current account first, opens Discord's official Register / Login screen (handling CAPTCHAs and registration natively), and automatically adds the new account when you finish — or automatically restores your previous account if you close and reopen Discord without completing sign-up.
-  - **Capture / Refresh Active Session** in one tap (updates existing profiles without losing custom tags or order).
-  - **Email & Password Sign-In** with full **2FA** support (Authenticator TOTP, SMS verification with send button, and 8-character Backup Codes).
-  - **Direct Token Input** supporting both user and bot tokens (with one-tap clipboard paste).
+- **Simple Sign-In & Sign-Up**:
+  - **Sign In / Sign Up**: Saves your current account first, opens Discord's official Login / Register screen (handling 2FA, passkeys, CAPTCHAs, and new account sign-up natively), and shows a floating **`← Back to @username`** pill at the top so you can cancel in one tap (with automatic restore on restart as backup). Once done, the new account is saved automatically.
+  - **Save / Update Active Account** in one tap right from the top card.
+  - **Use Token** supporting both user and bot tokens (with one-tap clipboard paste).
 - **Profile Organization & Health**:
   - Custom tags/labels (e.g., `Main`, `Gaming`, `Dev`) and manual ordering (**Move Up**, **Move Down**, **Pin to Top**).
   - Instant search/filtering in both the Quick Switcher (4+ profiles) and Settings (5+ profiles).
@@ -63,10 +62,9 @@ Serve it to your phone over ADB (see [Local Testing via ADB](#local-testing-via-
 
 Open **Settings → Valenced → Plugins → KuroSwitch** (or open KuroSwitch from the YouBar):
 
-- **Capture Active**: Saves your currently signed-in account's token in one tap. If it is already saved, tapping **Refresh** updates its token while preserving its custom tag and list position.
-- **+ Add → Sign Up / Native Login + Auto-Add**: Saves your active account, opens Discord's official Register / Login flow, and automatically adds the new account to KuroSwitch once Discord finishes signing in.
-- **+ Add → Email & Password**: Signs in directly via Discord's auth API. If 2FA is enabled, KuroSwitch automatically prompts for an Authenticator (TOTP), SMS, or Backup code.
-- **+ Add → User or Bot Token**: Validates a pasted token against `/users/@me` and adds or updates the profile.
+- **Save / Update Active Account**: Tap **Save** (or **Update**) on the active account card to save or refresh the currently signed-in account in one tap.
+- **Add → Sign In / Sign Up**: Saves your active account, opens Discord's official Sign In / Register screen with a floating **`← Back to @username`** pill at the top to return at any time, and auto-adds the new account once finished.
+- **Add → Use Token**: Validates a pasted user or bot token against `/users/@me` and adds or updates the profile.
 
 ### 2. Switching Accounts
 

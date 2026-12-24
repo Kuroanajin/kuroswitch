@@ -62,6 +62,9 @@ function BackupSheetContent({
 	}, [importInput])
 
 	const close = () => {
+		setExportPass('')
+		setExportPassConfirm('')
+		setImportPass('')
 		ActionSheetActionCreators.hideActionSheet(SHEET_KEY)
 	}
 
@@ -159,6 +162,8 @@ function BackupSheetContent({
 		setBusy(false)
 
 		if (summary.success) {
+			setImportPass('')
+			setImportInput('')
 			notify(
 				'KUROSWITCH_IMPORTED',
 				summary.message,
