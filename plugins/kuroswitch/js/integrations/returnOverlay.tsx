@@ -53,13 +53,20 @@ function nudgeSafeAreaOnce(): void {
 		for (const key of keys) {
 			const entry = byAppEntry[key]
 			const insets = entry?.safeAreaInsets
-			next[key] =
-				insets && typeof insets === 'object' && typeof insets.top === 'number'
-					? {
-							...entry,
-							safeAreaInsets: { ...insets, top: insets.top + INSET_NUDGE },
-						}
-					: entry
+			if (
+				insets &&
+				typeof insets === 'object' &&
+				typeof insets.top === 'number'
+			) {
+				const frac = Math.abs(insets.top - Math.round(insets.top))
+				const delta = frac < INSET_NUDGE * 0.5 ? INSET_NUDGE : -INSET_NUDGE
+				next[key] = {
+					...entry,
+					safeAreaInsets: { ...insets, top: insets.top + delta },
+				}
+			} else {
+				next[key] = entry
+			}
 		}
 		store.setState({ byAppEntry: next })
 	} catch {}
@@ -140,6 +147,7 @@ export function attachReturnOverlay(
 			for (const method of ['jsx', 'jsxs'] as const) {
 				track(
 					instead(ReactJSXRuntime, method, function (args, original) {
+						if (args[0] !== host) return Reflect.apply(original, this, args)
 						const element = Reflect.apply(original, this, args)
 						const props = args[1] as
 							| {
@@ -147,7 +155,7 @@ export function attachReturnOverlay(
 									offset?: { top?: number; bottom?: number }
 							  }
 							| undefined
-						if (args[0] !== host || props?.overlay !== true) return element
+						if (props?.overlay !== true) return element
 
 						// Render the return pill BEFORE ToastContainer so toasts always
 						// draw cleanly above it and are never hidden under the button.

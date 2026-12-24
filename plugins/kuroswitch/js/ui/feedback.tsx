@@ -1,4 +1,5 @@
 import {
+	ActionSheetActionCreators,
 	AlertActionCreators,
 	ToastActionCreators,
 } from '@valenced/discord/actions'
@@ -6,25 +7,57 @@ import { Design } from '@valenced/discord/design'
 import { Clipboard } from '@valenced/externals/react-native-clipboard'
 import { lookupGeneratedIconComponent } from '@valenced/utils/discord'
 import { useEffect, useState } from 'react'
-import { formatSafeError } from '../core/security'
+import { bytesToBase64, sha256, utf8Encode } from '../core/cipher'
+import { formatSafeError, zeroBytes } from '../core/security'
 
 const { AlertActionButton, AlertModal, Text } = Design
 
+const KUROSWITCH_SENSITIVE_SHEETS = [
+	'kuroswitch-quick-switcher',
+	'kuroswitch-profile-editor',
+	'kuroswitch-add-profile',
+	'kuroswitch-backup',
+] as const
+
+/**
+ * Dismisses all open KuroSwitch sheets (used when local PIN lock engages on
+ * app background, manual Lock Now, or TTL expiry) without touching unrelated
+ * Discord sheets.
+ */
+export function dismissKuroSwitchSheets(): void {
+	for (const key of KUROSWITCH_SENSITIVE_SHEETS) {
+		try {
+			ActionSheetActionCreators.hideActionSheet(key)
+		} catch {}
+	}
+}
+
 let clipboardWipeTimer: ReturnType<typeof setTimeout> | null = null
-let lastCopiedSecret: string | null = null
+let lastCopiedHash: string | null = null
+
+function hashSecret(secret: string): string {
+	const bytes = utf8Encode(secret)
+	const digest = sha256(bytes)
+	try {
+		return bytesToBase64(digest)
+	} finally {
+		zeroBytes(bytes, digest)
+	}
+}
 
 export function cancelPendingClipboardWipes(): void {
 	if (clipboardWipeTimer !== null) {
 		clearTimeout(clipboardWipeTimer)
 		clipboardWipeTimer = null
 	}
-	lastCopiedSecret = null
+	lastCopiedHash = null
 }
 
 /**
  * Copies a sensitive secret to the system clipboard and, when `autoClear` is
- * enabled, overwrites it with an empty string after `ttlMs` ONLY if the
- * clipboard still holds the same copied value.
+ * enabled, stores only its SHA-256 digest in memory and overwrites the
+ * clipboard with an empty string after `ttlMs` ONLY if the clipboard still
+ * matches the copied value.
  */
 export function copySecretToClipboard(
 	secret: string,
@@ -35,15 +68,15 @@ export function copySecretToClipboard(
 	cancelPendingClipboardWipes()
 	if (!autoClear) return
 
-	lastCopiedSecret = secret
+	lastCopiedHash = hashSecret(secret)
 	clipboardWipeTimer = setTimeout(() => {
-		const expected = lastCopiedSecret
+		const expectedHash = lastCopiedHash
 		clipboardWipeTimer = null
-		lastCopiedSecret = null
-		if (!expected) return
+		lastCopiedHash = null
+		if (!expectedHash) return
 		void Promise.resolve(Clipboard.getString())
 			.then(current => {
-				if (current === expected) {
+				if (current && hashSecret(current) === expectedHash) {
 					Clipboard.setString('')
 				}
 			})
@@ -155,15 +188,24 @@ const MULTI_ASSET_ICONS: Record<string, string[]> = {
 	],
 }
 
+const toastIconCache = new Map<
+	string,
+	ReturnType<typeof lookupGeneratedIconComponent>
+>()
+
 function resolveToastIcon(iconName?: string) {
 	if (!iconName) return undefined
+	const cached = toastIconCache.get(iconName)
+	if (cached) return cached
 	try {
 		const multi = MULTI_ASSET_ICONS[iconName]
-		if (multi) {
-			const [name, ...assets] = multi
-			return lookupGeneratedIconComponent(name, ...assets)
+		const resolved = multi
+			? lookupGeneratedIconComponent(multi[0], ...multi.slice(1))
+			: lookupGeneratedIconComponent(iconName)
+		if (resolved) {
+			toastIconCache.set(iconName, resolved)
 		}
-		return lookupGeneratedIconComponent(iconName)
+		return resolved
 	} catch {
 		return undefined
 	}
@@ -184,6 +226,7 @@ export function notify(
 			...(icon ? { icon } : {}),
 		})
 	} catch (error) {
+		markToastHidden(0)
 		console.warn('[KuroSwitch] Toast failed:', formatSafeError(error))
 	}
 }

@@ -1,6 +1,6 @@
 import { onFluxEventDispatched } from '@valenced/discord/flux'
 import { getActiveUser } from '../core/gateway'
-import { readConfig } from '../core/profiles'
+import { readConfigFlag } from '../core/profiles'
 import type { JsonStorage } from '@valenced/json-storage'
 import type { KuroSwitchConfig } from '../core/schema'
 
@@ -23,7 +23,7 @@ export function attachNotificationIsolation(
 	return onFluxEventDispatched<NotificationEvent>(
 		'NOTIFICATION_CREATE',
 		payload => {
-			if (!readConfig(storage).isolateNotifications) {
+			if (!readConfigFlag(storage, 'isolateNotifications')) {
 				return payload
 			}
 

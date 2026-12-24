@@ -31,6 +31,11 @@ const SHA256_K = new Uint32Array([
 const BASE64_ALPHABET =
 	'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
 
+const BASE64_DECODE_TABLE = new Int8Array(128).fill(-1)
+for (let i = 0; i < BASE64_ALPHABET.length; i++) {
+	BASE64_DECODE_TABLE[BASE64_ALPHABET.charCodeAt(i)] = i
+}
+
 const MAC_DOMAIN = utf8Encode('kuroswitch:backup:v1:mac')
 
 let prngCounter = 0
@@ -65,74 +70,114 @@ export function utf8Encode(str: string): Uint8Array {
 }
 
 export function utf8Decode(bytes: Uint8Array): string {
-	let out = ''
+	const parts: string[] = []
+	const chunk: number[] = []
+	const flush = () => {
+		if (chunk.length > 0) {
+			parts.push(String.fromCharCode(...chunk))
+			chunk.length = 0
+		}
+	}
+
 	let i = 0
-	while (i < bytes.length) {
+	const len = bytes.length
+	while (i < len) {
 		const b0 = bytes[i++]
 		if (b0 < 0x80) {
-			out += String.fromCharCode(b0)
-		} else if ((b0 & 0xe0) === 0xc0) {
+			chunk.push(b0)
+		} else if ((b0 & 0xe0) === 0xc0 && i < len) {
 			const b1 = bytes[i++] & 0x3f
-			out += String.fromCharCode(((b0 & 0x1f) << 6) | b1)
-		} else if ((b0 & 0xf0) === 0xe0) {
+			chunk.push(((b0 & 0x1f) << 6) | b1)
+		} else if ((b0 & 0xf0) === 0xe0 && i + 1 < len) {
 			const b1 = bytes[i++] & 0x3f
 			const b2 = bytes[i++] & 0x3f
-			out += String.fromCharCode(((b0 & 0x0f) << 12) | (b1 << 6) | b2)
-		} else {
+			chunk.push(((b0 & 0x0f) << 12) | (b1 << 6) | b2)
+		} else if ((b0 & 0xf8) === 0xf0 && i + 2 < len) {
 			const b1 = bytes[i++] & 0x3f
 			const b2 = bytes[i++] & 0x3f
 			const b3 = bytes[i++] & 0x3f
 			const cp = (((b0 & 0x07) << 18) | (b1 << 12) | (b2 << 6) | b3) - 0x10000
-			out += String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff))
+			if (cp >= 0 && cp <= 0xfffff) {
+				chunk.push(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff))
+			} else {
+				chunk.push(0xfffd)
+			}
+		} else {
+			chunk.push(0xfffd)
+			while (i < len && (bytes[i] & 0xc0) === 0x80) i++
 		}
+		if (chunk.length >= 2048) flush()
 	}
-	return out
+	flush()
+	return parts.join('')
 }
 
 export function bytesToBase64(bytes: Uint8Array): string {
-	let out = ''
-	for (let i = 0; i < bytes.length; i += 3) {
+	const len = bytes.length
+	if (len === 0) return ''
+	const parts: string[] = []
+	let buf = ''
+	for (let i = 0; i < len; i += 3) {
 		const b0 = bytes[i]
-		const has1 = i + 1 < bytes.length
-		const has2 = i + 2 < bytes.length
+		const has1 = i + 1 < len
+		const has2 = i + 2 < len
 		const b1 = has1 ? bytes[i + 1] : 0
 		const b2 = has2 ? bytes[i + 2] : 0
 		const n = (b0 << 16) | (b1 << 8) | b2
-		out += BASE64_ALPHABET[(n >>> 18) & 63]
-		out += BASE64_ALPHABET[(n >>> 12) & 63]
-		out += has1 ? BASE64_ALPHABET[(n >>> 6) & 63] : '='
-		out += has2 ? BASE64_ALPHABET[n & 63] : '='
+		buf +=
+			BASE64_ALPHABET[(n >>> 18) & 63] +
+			BASE64_ALPHABET[(n >>> 12) & 63] +
+			(has1 ? BASE64_ALPHABET[(n >>> 6) & 63] : '=') +
+			(has2 ? BASE64_ALPHABET[n & 63] : '=')
+		if (buf.length >= 2048) {
+			parts.push(buf)
+			buf = ''
+		}
 	}
-	return out
+	if (buf) parts.push(buf)
+	return parts.join('')
+}
+
+function decodeBase64Char(str: string, index: number): number {
+	const code = str.charCodeAt(index)
+	return code < 128 ? BASE64_DECODE_TABLE[code] : -1
 }
 
 export function base64ToBytes(input: string): Uint8Array {
 	const cleaned = input.replace(/\s+/g, '')
-	if (cleaned.length % 4 !== 0) {
+	const len = cleaned.length
+	if (len === 0) return new Uint8Array(0)
+	if (len % 4 !== 0) {
 		throw new Error('Invalid base64 payload')
 	}
-	const out: number[] = []
-	for (let i = 0; i < cleaned.length; i += 4) {
-		const c0 = BASE64_ALPHABET.indexOf(cleaned[i])
-		const c1 = BASE64_ALPHABET.indexOf(cleaned[i + 1])
-		const c2 =
-			cleaned[i + 2] === '=' ? -1 : BASE64_ALPHABET.indexOf(cleaned[i + 2])
-		const c3 =
-			cleaned[i + 3] === '=' ? -1 : BASE64_ALPHABET.indexOf(cleaned[i + 3])
-		if (
-			c0 < 0 ||
-			c1 < 0 ||
-			(cleaned[i + 2] !== '=' && c2 < 0) ||
-			(cleaned[i + 3] !== '=' && c3 < 0)
-		) {
+
+	const hasPad1 = cleaned.charCodeAt(len - 1) === 61
+	const hasPad2 = hasPad1 && cleaned.charCodeAt(len - 2) === 61
+	const padLen = (hasPad1 ? 1 : 0) + (hasPad2 ? 1 : 0)
+	const out = new Uint8Array((len / 4) * 3 - padLen)
+
+	let outIdx = 0
+	const lastGroup = len - 4
+	for (let i = 0; i < len; i += 4) {
+		const isLast = i === lastGroup
+		const c0 = decodeBase64Char(cleaned, i)
+		const c1 = decodeBase64Char(cleaned, i + 1)
+		const isEq2 = isLast && hasPad2
+		const isEq3 = isLast && hasPad1
+		const c2 = isEq2 ? 0 : decodeBase64Char(cleaned, i + 2)
+		const c3 = isEq3 ? 0 : decodeBase64Char(cleaned, i + 3)
+
+		if (c0 < 0 || c1 < 0 || c2 < 0 || c3 < 0) {
 			throw new Error('Invalid base64 character')
 		}
-		const n = (c0 << 18) | (c1 << 12) | (Math.max(c2, 0) << 6) | Math.max(c3, 0)
-		out.push((n >>> 16) & 0xff)
-		if (c2 >= 0) out.push((n >>> 8) & 0xff)
-		if (c3 >= 0) out.push(n & 0xff)
+
+		const n = (c0 << 18) | (c1 << 12) | (c2 << 6) | c3
+		out[outIdx++] = (n >>> 16) & 0xff
+		if (!isEq2) out[outIdx++] = (n >>> 8) & 0xff
+		if (!isEq3) out[outIdx++] = n & 0xff
 	}
-	return new Uint8Array(out)
+
+	return out
 }
 
 function rotr(x: number, bits: number): number {
@@ -140,24 +185,9 @@ function rotr(x: number, bits: number): number {
 }
 
 /**
- * Compresses a single 64-byte SHA-256 block into `state` (8 x uint32),
- * using caller-supplied scratch `w` (64 x uint32) to avoid allocations.
+ * Compresses 16 preloaded big-endian uint32 words in `w[0..15]` into `state`.
  */
-function compressBlock(
-	state: Uint32Array,
-	block: Uint8Array,
-	offset: number,
-	w: Uint32Array,
-): void {
-	for (let i = 0; i < 16; i++) {
-		const p = offset + i * 4
-		w[i] =
-			((block[p] << 24) |
-				(block[p + 1] << 16) |
-				(block[p + 2] << 8) |
-				block[p + 3]) >>>
-			0
-	}
+function compressWords(state: Uint32Array, w: Uint32Array): void {
 	for (let i = 16; i < 64; i++) {
 		const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3)
 		const s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10)
@@ -201,10 +231,36 @@ function compressBlock(
 	state[7] = (state[7] + h) >>> 0
 }
 
-function writeStateToBytes(state: Uint32Array, out: Uint8Array): void {
+/**
+ * Compresses a single 64-byte SHA-256 block into `state` (8 x uint32),
+ * using caller-supplied scratch `w` (64 x uint32) to avoid allocations.
+ */
+function compressBlock(
+	state: Uint32Array,
+	block: Uint8Array,
+	offset: number,
+	w: Uint32Array,
+): void {
+	for (let i = 0; i < 16; i++) {
+		const p = offset + i * 4
+		w[i] =
+			((block[p] << 24) |
+				(block[p + 1] << 16) |
+				(block[p + 2] << 8) |
+				block[p + 3]) >>>
+			0
+	}
+	compressWords(state, w)
+}
+
+function writeStateToBytes(
+	state: Uint32Array,
+	out: Uint8Array,
+	offset = 0,
+): void {
 	for (let i = 0; i < 8; i++) {
 		const v = state[i]
-		const p = i * 4
+		const p = offset + i * 4
 		out[p] = (v >>> 24) & 0xff
 		out[p + 1] = (v >>> 16) & 0xff
 		out[p + 2] = (v >>> 8) & 0xff
@@ -229,11 +285,10 @@ function writeUint64BE(
 	buf[offset + 7] = bitLenLo & 0xff
 }
 
-function sha256FromState(
+function sha256WordsFromState(
 	initialState: Uint32Array,
 	prefixBytes: number,
 	data: Uint8Array,
-	out: Uint8Array,
 	w: Uint32Array,
 	workState: Uint32Array,
 	tailBlock: Uint8Array,
@@ -248,8 +303,8 @@ function sha256FromState(
 
 	const rem = len - offset
 	tailBlock.fill(0)
-	if (rem > 0) {
-		tailBlock.set(data.subarray(offset), 0)
+	for (let i = 0; i < rem; i++) {
+		tailBlock[i] = data[offset + i]
 	}
 	tailBlock[rem] = 0x80
 
@@ -260,7 +315,6 @@ function sha256FromState(
 	}
 	writeUint64BE(tailBlock, 56, totalBytes)
 	compressBlock(workState, tailBlock, 0, w)
-	writeStateToBytes(workState, out)
 }
 
 export function sha256(message: Uint8Array): Uint8Array {
@@ -268,7 +322,8 @@ export function sha256(message: Uint8Array): Uint8Array {
 	const w = new Uint32Array(64)
 	const workState = new Uint32Array(8)
 	const tailBlock = new Uint8Array(64)
-	sha256FromState(SHA256_IV, 0, message, out, w, workState, tailBlock)
+	sha256WordsFromState(SHA256_IV, 0, message, w, workState, tailBlock)
+	writeStateToBytes(workState, out)
 	return out
 }
 
@@ -278,8 +333,6 @@ interface HmacContext {
 	w: Uint32Array
 	workState: Uint32Array
 	tailBlock: Uint8Array
-	innerDigest: Uint8Array
-	outerBlock: Uint8Array
 }
 
 /**
@@ -289,7 +342,9 @@ interface HmacContext {
 function createHmacContext(key: Uint8Array): HmacContext {
 	const block = new Uint8Array(64)
 	if (key.length > 64) {
-		block.set(sha256(key))
+		const hashedKey = sha256(key)
+		block.set(hashedKey)
+		zeroBytes(hashedKey)
 	} else {
 		block.set(key)
 	}
@@ -307,35 +362,68 @@ function createHmacContext(key: Uint8Array): HmacContext {
 
 	zeroBytes(block, pad)
 
-	// Pre-populate constant SHA-256 padding for the 32-byte outer digest block (total = 96 bytes = 768 bits)
-	const outerBlock = new Uint8Array(64)
-	outerBlock[32] = 0x80
-	writeUint64BE(outerBlock, 56, 96)
-
 	return {
 		innerMidstate,
 		outerMidstate,
 		w,
 		workState: new Uint32Array(8),
 		tailBlock: new Uint8Array(64),
-		innerDigest: new Uint8Array(32),
-		outerBlock,
 	}
 }
 
-function hmacInto(ctx: HmacContext, data: Uint8Array, out: Uint8Array): void {
-	sha256FromState(
+/**
+ * Compresses an 8-word (32-byte) digest with constant 96-byte (768-bit)
+ * SHA-256 padding directly in word space without byte packing or allocations.
+ */
+function compressDigestWords(
+	midstate: Uint32Array,
+	words: Uint32Array,
+	outState: Uint32Array,
+	w: Uint32Array,
+): void {
+	w[0] = words[0]
+	w[1] = words[1]
+	w[2] = words[2]
+	w[3] = words[3]
+	w[4] = words[4]
+	w[5] = words[5]
+	w[6] = words[6]
+	w[7] = words[7]
+	w[8] = 0x80000000
+	w[9] = 0
+	w[10] = 0
+	w[11] = 0
+	w[12] = 0
+	w[13] = 0
+	w[14] = 0
+	w[15] = 768
+	outState.set(midstate)
+	compressWords(outState, w)
+}
+
+function hmacIntoWords(ctx: HmacContext, data: Uint8Array): void {
+	sha256WordsFromState(
 		ctx.innerMidstate,
 		64,
 		data,
-		ctx.innerDigest,
 		ctx.w,
 		ctx.workState,
 		ctx.tailBlock,
 	)
-	ctx.outerBlock.set(ctx.innerDigest, 0)
-	ctx.workState.set(ctx.outerMidstate)
-	compressBlock(ctx.workState, ctx.outerBlock, 0, ctx.w)
+	compressDigestWords(ctx.outerMidstate, ctx.workState, ctx.workState, ctx.w)
+}
+
+/**
+ * In-place word-level HMAC-SHA256 over the 32-byte digest currently in
+ * `ctx.workState`, used by PBKDF2's hot inner loop with zero heap allocations.
+ */
+function hmac32WordsInPlace(ctx: HmacContext): void {
+	compressDigestWords(ctx.innerMidstate, ctx.workState, ctx.workState, ctx.w)
+	compressDigestWords(ctx.outerMidstate, ctx.workState, ctx.workState, ctx.w)
+}
+
+function hmacInto(ctx: HmacContext, data: Uint8Array, out: Uint8Array): void {
+	hmacIntoWords(ctx, data)
 	writeStateToBytes(ctx.workState, out)
 }
 
@@ -346,8 +434,6 @@ function disposeHmacContext(ctx: HmacContext): void {
 		ctx.w,
 		ctx.workState,
 		ctx.tailBlock,
-		ctx.innerDigest,
-		ctx.outerBlock,
 	)
 }
 
@@ -374,29 +460,32 @@ export function pbkdf2Sha256(
 	const saltBlock = new Uint8Array(salt.length + 4)
 	saltBlock.set(salt)
 	const saltView = new DataView(saltBlock.buffer)
-	const u = new Uint8Array(32)
-	const nextU = new Uint8Array(32)
-	const t = new Uint8Array(32)
+	const tWords = new Uint32Array(8)
 
 	try {
 		for (let blockIndex = 1; blockIndex <= blocks; blockIndex++) {
 			saltView.setUint32(salt.length, blockIndex, false)
-			hmacInto(ctx, saltBlock, u)
-			t.set(u)
+			hmacIntoWords(ctx, saltBlock)
+			tWords.set(ctx.workState)
 			for (let i = 1; i < iterations; i++) {
-				hmacInto(ctx, u, nextU)
-				u.set(nextU)
-				for (let j = 0; j < 32; j++) {
-					t[j] ^= u[j]
-				}
+				hmac32WordsInPlace(ctx)
+				const u = ctx.workState
+				tWords[0] = (tWords[0] ^ u[0]) >>> 0
+				tWords[1] = (tWords[1] ^ u[1]) >>> 0
+				tWords[2] = (tWords[2] ^ u[2]) >>> 0
+				tWords[3] = (tWords[3] ^ u[3]) >>> 0
+				tWords[4] = (tWords[4] ^ u[4]) >>> 0
+				tWords[5] = (tWords[5] ^ u[5]) >>> 0
+				tWords[6] = (tWords[6] ^ u[6]) >>> 0
+				tWords[7] = (tWords[7] ^ u[7]) >>> 0
 			}
-			derived.set(t, (blockIndex - 1) * 32)
+			writeStateToBytes(tWords, derived, (blockIndex - 1) * 32)
 		}
 
 		return derived.slice(0, dkLen)
 	} finally {
 		disposeHmacContext(ctx)
-		zeroBytes(derived, saltBlock, u, nextU, t)
+		zeroBytes(derived, saltBlock, tWords)
 	}
 }
 
@@ -420,32 +509,35 @@ export async function pbkdf2Sha256Async(
 	const saltBlock = new Uint8Array(salt.length + 4)
 	saltBlock.set(salt)
 	const saltView = new DataView(saltBlock.buffer)
-	const u = new Uint8Array(32)
-	const nextU = new Uint8Array(32)
-	const t = new Uint8Array(32)
+	const tWords = new Uint32Array(8)
 
 	try {
 		for (let blockIndex = 1; blockIndex <= blocks; blockIndex++) {
 			saltView.setUint32(salt.length, blockIndex, false)
-			hmacInto(ctx, saltBlock, u)
-			t.set(u)
+			hmacIntoWords(ctx, saltBlock)
+			tWords.set(ctx.workState)
 
 			let i = 1
 			while (i < iterations) {
 				const limit = Math.min(iterations, i + CHUNK_ITERATIONS)
 				for (; i < limit; i++) {
-					hmacInto(ctx, u, nextU)
-					u.set(nextU)
-					for (let j = 0; j < 32; j++) {
-						t[j] ^= u[j]
-					}
+					hmac32WordsInPlace(ctx)
+					const u = ctx.workState
+					tWords[0] = (tWords[0] ^ u[0]) >>> 0
+					tWords[1] = (tWords[1] ^ u[1]) >>> 0
+					tWords[2] = (tWords[2] ^ u[2]) >>> 0
+					tWords[3] = (tWords[3] ^ u[3]) >>> 0
+					tWords[4] = (tWords[4] ^ u[4]) >>> 0
+					tWords[5] = (tWords[5] ^ u[5]) >>> 0
+					tWords[6] = (tWords[6] ^ u[6]) >>> 0
+					tWords[7] = (tWords[7] ^ u[7]) >>> 0
 				}
 				if (i < iterations) {
 					await yieldFrame()
 				}
 			}
 
-			derived.set(t, (blockIndex - 1) * 32)
+			writeStateToBytes(tWords, derived, (blockIndex - 1) * 32)
 			if (blockIndex < blocks) {
 				await yieldFrame()
 			}
@@ -454,7 +546,7 @@ export async function pbkdf2Sha256Async(
 		return derived.slice(0, dkLen)
 	} finally {
 		disposeHmacContext(ctx)
-		zeroBytes(derived, saltBlock, u, nextU, t)
+		zeroBytes(derived, saltBlock, tWords)
 	}
 }
 
@@ -499,6 +591,7 @@ function secureRandomBytes(length: number): Uint8Array {
 		const block = sha256(seed)
 		const take = Math.min(block.length, length - offset)
 		out.set(block.subarray(0, take), offset)
+		zeroBytes(seed, block)
 		offset += take
 	}
 	return out
@@ -764,7 +857,9 @@ export async function verifyPinAsync(
 	let expected: Uint8Array | undefined
 	try {
 		const parts = digest.split(':')
-		if (parts.length !== 4 || parts[0] !== 'v1') return false
+		if (parts.length !== 4 || parts[0] !== 'v1' || !/^\d+$/.test(parts[1])) {
+			return false
+		}
 		const iterations = Number.parseInt(parts[1], 10)
 		if (
 			!Number.isInteger(iterations) ||

@@ -56,6 +56,7 @@ export interface KuroSwitchConfig {
 	pinDigest: string | null
 	autoSyncActiveProfile: boolean
 	autoClearClipboard: boolean
+	verifyBeforeSwitch: boolean
 	youBarShortcut: boolean
 	holdProfileTabForKuroSwitch: boolean
 	rememberLastProfile: boolean
@@ -79,6 +80,7 @@ export const DefaultConfig: KuroSwitchConfig = {
 	pinDigest: null,
 	autoSyncActiveProfile: true,
 	autoClearClipboard: true,
+	verifyBeforeSwitch: false,
 	youBarShortcut: true,
 	holdProfileTabForKuroSwitch: true,
 	rememberLastProfile: true,

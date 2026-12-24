@@ -1,16 +1,26 @@
 import { describe, expect, it } from 'bun:test'
 import {
 	applyImportedRecords,
+	collectProfileTags,
 	detectBackupFormat,
+	filterProfiles,
 	formatProfileName,
 	formatRelativeTime,
 	mergeProfileRecord,
 	normalizeTagColor,
+	removeExpiredProfilesFromConfig,
 	removeProfileFromConfig,
 	reorderProfileIds,
+	selectProfileList,
 	sortProfileList,
 } from '../plugins/kuroswitch/js/core/profileState'
 import { DefaultConfig } from '../plugins/kuroswitch/js/core/schema'
+import {
+	mutateConfig,
+	readConfigFlag,
+} from '../plugins/kuroswitch/js/core/storageQueue'
+import type { JsonStorage } from '@valenced/json-storage'
+import type { KuroSwitchConfig } from '../plugins/kuroswitch/js/core/schema'
 
 describe('KuroSwitch profile state reducers', () => {
 	it('adds new profiles and refreshes existing tokens while preserving tag & order', () => {
@@ -180,6 +190,7 @@ describe('KuroSwitch profile state reducers', () => {
 		expect(DefaultConfig.holdProfileTabForKuroSwitch).toBe(true)
 		expect(DefaultConfig.autoSyncActiveProfile).toBe(true)
 		expect(DefaultConfig.autoClearClipboard).toBe(true)
+		expect(DefaultConfig.verifyBeforeSwitch).toBe(false)
 		expect(DefaultConfig.sortMode).toBe('manual')
 		expect(DefaultConfig.pinDigest).toBeNull()
 		expect(DefaultConfig.pendingAutoCapture).toBe(false)
@@ -244,6 +255,8 @@ describe('KuroSwitch profile state reducers', () => {
 		expect(formatRelativeTime(now - 3 * 3_600_000, now)).toBe('3h ago')
 		expect(formatRelativeTime(now - 4 * 86_400_000, now)).toBe('4d ago')
 		expect(formatRelativeTime(now - 21 * 86_400_000, now)).toBe('3w ago')
+		expect(formatRelativeTime(now - 90 * 86_400_000, now)).toBe('3mo ago')
+		expect(formatRelativeTime(now - 400 * 86_400_000, now)).toBe('1y ago')
 	})
 
 	it('preserves tag colors, private notes, and lastUsedAt across refreshes and imports', () => {
@@ -325,5 +338,214 @@ describe('KuroSwitch profile state reducers', () => {
 		expect(res.imported).toBe(1)
 		expect(res.skipped).toBe(2)
 		expect(Object.keys(res.next.profiles)).toEqual(['72'])
+	})
+
+	it('collects unique colored tags, filters profiles, and bulk-removes expired profiles', () => {
+		const p1 = {
+			id: '1',
+			username: 'main_acc',
+			discriminator: '0',
+			avatar: null,
+			displayName: 'Main One',
+			token: 'a.b.c',
+			addedAt: 1000,
+			label: 'Main',
+			labelColor: 'green' as const,
+			memo: 'daily driver',
+			health: 'valid' as const,
+		}
+		const p2 = {
+			id: '2',
+			username: 'alt_gamer',
+			discriminator: '0',
+			avatar: null,
+			displayName: 'Gamer',
+			token: 'd.e.f',
+			addedAt: 2000,
+			label: 'Gaming',
+			labelColor: 'blurple' as const,
+			health: 'invalid' as const,
+		}
+		const p3 = {
+			id: '3',
+			username: 'main_backup',
+			discriminator: '0',
+			avatar: null,
+			displayName: 'Backup',
+			token: 'g.h.i',
+			addedAt: 3000,
+			label: 'main',
+			labelColor: 'amber' as const,
+			health: 'invalid' as const,
+		}
+
+		const list = [p1, p2, p3]
+		expect(collectProfileTags(list)).toEqual([
+			{ label: 'Main', color: 'green', count: 2 },
+			{ label: 'Gaming', color: 'blurple', count: 1 },
+		])
+
+		expect(filterProfiles(list, '', 'main').map(p => p.id)).toEqual(['1', '3'])
+		expect(filterProfiles(list, 'daily', 'main').map(p => p.id)).toEqual(['1'])
+		expect(filterProfiles(list, 'gamer', null).map(p => p.id)).toEqual(['2'])
+
+		const cfg = {
+			...DefaultConfig,
+			profiles: { '1': p1, '2': p2, '3': p3 },
+			order: ['1', '2', '3'],
+			lastActiveId: '2',
+			pendingCaptureExcludeId: '2',
+			pendingReturnProfileId: '3',
+		}
+		const cleaned = removeExpiredProfilesFromConfig(cfg)
+		expect(cleaned.removed).toBe(2)
+		expect(Object.keys(cleaned.next.profiles)).toEqual(['1'])
+		expect(cleaned.next.order).toEqual(['1'])
+		expect(cleaned.next.lastActiveId).toBeNull()
+		expect(cleaned.next.pendingCaptureExcludeId).toBeNull()
+		expect(cleaned.next.pendingReturnProfileId).toBeNull()
+
+		// Tag color upgrades from default 'slate' when another profile defines an explicit color
+		expect(
+			collectProfileTags([
+				{ ...p1, label: 'Work', labelColor: undefined },
+				{ ...p2, label: 'work', labelColor: 'cyan' },
+			]),
+		).toEqual([{ label: 'Work', color: 'cyan', count: 2 }])
+	})
+
+	it('handles malformed import records safely without crashing and trims blank tags', () => {
+		const malformed = [
+			null,
+			{ username: 'no_id', token: 'a.b.c' },
+			{ id: 12345, username: 'num_id', token: 'a.b.c' },
+			{ id: '80', username: 'bad_tok', token: { nested: true } },
+			{
+				id: '81',
+				username: 'clean_user',
+				token: 'good.tok.en',
+				label: '   ',
+				labelColor: 'green',
+			},
+		] as unknown as Parameters<typeof applyImportedRecords>[1]
+
+		const res = applyImportedRecords(DefaultConfig, malformed, [], true, 90_000)
+		expect(res.imported).toBe(1)
+		expect(res.skipped).toBe(4)
+		expect(res.next.profiles['81'].label).toBeUndefined()
+		expect(res.next.profiles['81'].labelColor).toBeUndefined()
+	})
+
+	it('selects deduplicated profiles with live active overlay and bot filtering', () => {
+		const cfg: KuroSwitchConfig = {
+			...DefaultConfig,
+			profiles: {
+				'1': {
+					id: '1',
+					username: 'old_name',
+					discriminator: '0',
+					avatar: null,
+					displayName: 'Old',
+					token: 'a.b.c',
+					addedAt: 1000,
+				},
+				'2': {
+					id: '2',
+					username: 'bot_acc',
+					discriminator: '0',
+					avatar: null,
+					displayName: 'Bot',
+					token: 'Bot x.y.z',
+					addedAt: 2000,
+				},
+			},
+			order: ['1', '1', '2'],
+		}
+
+		const list = selectProfileList(cfg, {
+			id: '1',
+			username: 'new_name',
+			globalName: 'New Display',
+			avatar: 'av99',
+		})
+		expect(list.length).toBe(1)
+		expect(list[0].username).toBe('new_name')
+		expect(list[0].displayName).toBe('New Display')
+		expect(list[0].avatar).toBe('av99')
+	})
+
+	it('serializes concurrent storage mutations and hydrates unloaded storage before writing', async () => {
+		const disk: KuroSwitchConfig = {
+			...DefaultConfig,
+			profiles: {
+				persisted: {
+					id: 'persisted',
+					username: 'saved_user',
+					discriminator: '0',
+					avatar: null,
+					displayName: 'Saved',
+					token: 'saved.tok.en',
+					addedAt: 100,
+				},
+			},
+			order: ['persisted'],
+		}
+
+		let currentDisk = { ...disk }
+		const mockStorage = {
+			loaded: false,
+			cache: { ...DefaultConfig } as KuroSwitchConfig,
+			async get() {
+				await new Promise(r => setTimeout(r, 15))
+				this.loaded = true
+				this.cache = { ...currentDisk }
+				return this.cache
+			},
+			async set(val: KuroSwitchConfig) {
+				await new Promise(r => setTimeout(r, 5))
+				currentDisk = { ...val }
+				this.cache = { ...val }
+			},
+		} as unknown as JsonStorage<KuroSwitchConfig>
+
+		expect(readConfigFlag(mockStorage, 'cleanReloadOnSwitch')).toBe(true)
+
+		// Fire concurrent mutations BEFORE storage.loaded is true, plus one throwing mutation
+		const p1 = mutateConfig(mockStorage, cur => ({
+			next: { ...cur, preferUsername: true },
+			result: 'flag1',
+		}))
+		const p2 = mutateConfig(mockStorage, () => {
+			throw new Error('simulated error')
+		})
+		const p3 = mutateConfig(mockStorage, cur => ({
+			next: mergeProfileRecord(cur, {
+				id: 'added',
+				username: 'second',
+				discriminator: '0',
+				avatar: null,
+				displayName: 'Second',
+				token: 'two.tok.en',
+			}).next,
+			result: 'added',
+		}))
+		const p4 = mutateConfig(mockStorage, cur => ({
+			next: { ...cur, verifyBeforeSwitch: true },
+			result: 'flag2',
+		}))
+
+		expect(await p1).toBe('flag1')
+		await expect(p2).rejects.toThrow('simulated error')
+		expect(await p3).toBe('added')
+		expect(await p4).toBe('flag2')
+
+		// Persisted profile was NOT wiped and all concurrent updates survived
+		expect(Object.keys(currentDisk.profiles).sort()).toEqual([
+			'added',
+			'persisted',
+		])
+		expect(currentDisk.preferUsername).toBe(true)
+		expect(currentDisk.verifyBeforeSwitch).toBe(true)
+		expect(readConfigFlag(mockStorage, 'verifyBeforeSwitch')).toBe(true)
 	})
 })

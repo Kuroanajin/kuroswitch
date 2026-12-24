@@ -2,7 +2,7 @@ import TableRowAssetIcon from '@valenced/components/TableRowAssetIcon'
 import { ActionSheetActionCreators } from '@valenced/discord/actions'
 import { Design } from '@valenced/discord/design'
 import { Clipboard } from '@valenced/externals/react-native-clipboard'
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { ScrollView, View } from 'react-native'
 import { getActiveUser } from '../core/gateway'
 import {
@@ -38,6 +38,8 @@ interface AddProfileSheetProps {
 	initialStage?: AddProfileStage
 	initialLabel?: string
 	titleOverride?: string
+	expectedProfileId?: string
+	expectedUsername?: string
 }
 
 function AddProfileSheetContent({
@@ -46,6 +48,8 @@ function AddProfileSheetContent({
 	initialStage = 'menu',
 	initialLabel = '',
 	titleOverride,
+	expectedProfileId,
+	expectedUsername,
 }: AddProfileSheetProps) {
 	storage.use()
 
@@ -54,6 +58,21 @@ function AddProfileSheetContent({
 	const [label, setLabel] = useState(initialLabel)
 	const [error, setError] = useState<string | null>(null)
 	const [busy, setBusy] = useState(false)
+	const unmountedRef = useRef(false)
+
+	useEffect(() => {
+		unmountedRef.current = false
+		return () => {
+			unmountedRef.current = true
+		}
+	}, [])
+
+	useEffect(() => {
+		setStage(initialStage)
+		setLabel(initialLabel)
+		setToken('')
+		setError(null)
+	}, [initialStage, initialLabel, expectedProfileId])
 
 	const config = readConfig(storage)
 	const activeUser = getActiveUser()
@@ -67,35 +86,59 @@ function AddProfileSheetContent({
 	}
 
 	const handleCaptureActive = async () => {
+		if (busy) return
 		setBusy(true)
 		setError(null)
-		const res = await captureActiveProfile(storage, pluginId)
-		setBusy(false)
-		if (res.success) {
-			notify('KUROSWITCH_CAPTURED', res.message, 'success', 'CircleCheckIcon')
-			close()
-		} else {
-			setError(res.message)
+		try {
+			const res = await captureActiveProfile(storage, pluginId)
+			if (unmountedRef.current) return
+			if (res.success) {
+				notify('KUROSWITCH_CAPTURED', res.message, 'success', 'CircleCheckIcon')
+				close()
+			} else {
+				setError(res.message)
+			}
+		} catch {
+			if (!unmountedRef.current) setError('Could not save active account.')
+		} finally {
+			if (!unmountedRef.current) setBusy(false)
 		}
 	}
 
 	const handleSaveToken = async () => {
+		if (busy) return
 		setBusy(true)
 		setError(null)
-		const res = await saveProfileByToken(storage, pluginId, token, label)
-		setBusy(false)
-
-		if (res.success) {
-			notify('KUROSWITCH_ADDED', res.message, 'success', 'CircleCheckIcon')
-			close()
-		} else {
-			setError(res.message)
+		try {
+			const expectedUser =
+				expectedProfileId && expectedUsername
+					? { id: expectedProfileId, username: expectedUsername }
+					: undefined
+			const res = await saveProfileByToken(
+				storage,
+				pluginId,
+				token,
+				label,
+				expectedUser,
+			)
+			if (unmountedRef.current) return
+			if (res.success) {
+				notify('KUROSWITCH_ADDED', res.message, 'success', 'CircleCheckIcon')
+				close()
+			} else {
+				setError(res.message)
+			}
+		} catch {
+			if (!unmountedRef.current) setError('Could not validate token.')
+		} finally {
+			if (!unmountedRef.current) setBusy(false)
 		}
 	}
 
 	const handlePasteClipboard = async () => {
 		try {
 			const clip = await Clipboard.getString()
+			if (unmountedRef.current) return
 			if (clip?.trim()) {
 				setToken(clip.trim())
 				setError(null)
@@ -103,11 +146,12 @@ function AddProfileSheetContent({
 				setError('Clipboard is empty.')
 			}
 		} catch {
-			setError('Unable to read clipboard.')
+			if (!unmountedRef.current) setError('Unable to read clipboard.')
 		}
 	}
 
 	const handleSignInOrSignUp = () => {
+		if (busy) return
 		const backLabel = activeUser
 			? `← Back to @${activeUser.username}`
 			: '← Back'
@@ -118,19 +162,24 @@ function AddProfileSheetContent({
 			message: `Your current account is saved first, then Discord’s official Sign In / Register screen opens and saves the new account automatically.\n\nTap "${backLabel}" in the top-right corner any time if you change your mind.`,
 			confirmLabel: 'Continue',
 			onConfirm: async () => {
-				setBusy(true)
-				setError(null)
-				setToken('')
+				if (!unmountedRef.current) {
+					setBusy(true)
+					setError(null)
+					setToken('')
+				}
 				ActionSheetActionCreators.hideAllActionSheets()
-				const res = await startNativeAuthAutoCapture(storage, pluginId)
-				setBusy(false)
-				if (!res.success) {
-					notify(
-						'KUROSWITCH_CAPTURE_ABORT',
-						res.message,
-						'critical',
-						'CircleXIcon',
-					)
+				try {
+					const res = await startNativeAuthAutoCapture(storage, pluginId)
+					if (!res.success) {
+						notify(
+							'KUROSWITCH_CAPTURE_ABORT',
+							res.message,
+							'critical',
+							'CircleXIcon',
+						)
+					}
+				} finally {
+					if (!unmountedRef.current) setBusy(false)
 				}
 			},
 		})

@@ -5,7 +5,8 @@ import {
 } from '@valenced/modules/finders/filters'
 import { after } from '@valenced/patcher'
 import { cloneElement, isValidElement } from 'react'
-import { readConfig } from '../core/profiles'
+import { readConfigFlag } from '../core/profiles'
+import { formatSafeError } from '../core/security'
 import type { JsonStorage } from '@valenced/json-storage'
 import type { ReactElement } from 'react'
 import type { KuroSwitchConfig } from '../core/schema'
@@ -50,6 +51,8 @@ const withProfileTabComponent = createFilterGenerator<[]>(
 	FilterScopes.Initialized,
 )
 
+const PROFILE_TAB_LABEL_RE = /\b(you|profile|account)\b/i
+
 function matchesProfileTab(
 	element: unknown,
 ): element is ReactElement<TabButtonProps> {
@@ -66,13 +69,8 @@ function matchesProfileTab(
 		return true
 	}
 
-	const label = props.accessibilityLabel?.toLowerCase?.()
-	return Boolean(
-		label &&
-			(label.includes('you') ||
-				label.includes('profile') ||
-				label.includes('account')),
-	)
+	const label = props.accessibilityLabel
+	return typeof label === 'string' && PROFILE_TAB_LABEL_RE.test(label)
 }
 
 export function attachProfileTabTrigger(
@@ -81,9 +79,10 @@ export function attachProfileTabTrigger(
 ): () => void {
 	const teardowns: Array<() => void> = []
 	const patched = new WeakSet<object>()
+	let stopped = false
 
 	const patchModule = (mod: Record<string, any> | undefined) => {
-		if (!mod) return
+		if (stopped || !mod) return
 		const hasDefault = typeof mod === 'object' && 'default' in mod
 		const target = hasDefault ? mod.default : mod
 		if (
@@ -99,20 +98,23 @@ export function attachProfileTabTrigger(
 			if (!matchesProfileTab(result)) return result
 
 			const nativeLongPress = result.props.onLongPress
-			if (!readConfig(storage).holdProfileTabForKuroSwitch) {
+			if (!readConfigFlag(storage, 'holdProfileTabForKuroSwitch')) {
 				return result
 			}
 
 			return cloneElement(result, {
 				onLongPress: (...args: unknown[]) => {
-					if (!readConfig(storage).holdProfileTabForKuroSwitch) {
+					if (!readConfigFlag(storage, 'holdProfileTabForKuroSwitch')) {
 						nativeLongPress?.(...args)
 						return
 					}
 					try {
 						onOpenSwitcher()
 					} catch (error) {
-						console.error('[KuroSwitch] Profile tab trigger failed:', error)
+						console.error(
+							'[KuroSwitch] Profile tab trigger failed:',
+							formatSafeError(error),
+						)
 					}
 				},
 			})
@@ -128,7 +130,10 @@ export function attachProfileTabTrigger(
 				teardowns.push(after(target, 'type', intercept))
 			}
 		} catch (error) {
-			console.error('[KuroSwitch] Failed to patch profile tab:', error)
+			console.error(
+				'[KuroSwitch] Failed to patch profile tab:',
+				formatSafeError(error),
+			)
 		}
 	}
 
@@ -144,7 +149,8 @@ export function attachProfileTabTrigger(
 	} catch {}
 
 	return () => {
-		for (const teardown of teardowns) {
+		stopped = true
+		for (const teardown of teardowns.splice(0)) {
 			try {
 				teardown()
 			} catch {}

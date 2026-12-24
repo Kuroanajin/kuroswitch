@@ -1,9 +1,10 @@
 import { ActionSheetActionCreators } from '@valenced/discord/actions'
 import { Design } from '@valenced/discord/design'
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { ScrollView, View } from 'react-native'
 import {
 	clearPinCode,
+	getPinLockoutRemainingMs,
 	isPinUnlocked,
 	setPinCode,
 	touchPinSession,
@@ -38,6 +39,30 @@ function PinSheetContent({
 	const [confirmPin, setConfirmPin] = useState('')
 	const [error, setError] = useState<string | null>(null)
 	const [busy, setBusy] = useState(false)
+	const [lockoutSec, setLockoutSec] = useState(() =>
+		Math.ceil(getPinLockoutRemainingMs() / 1000),
+	)
+
+	const unmountedRef = useRef(false)
+	useEffect(() => {
+		unmountedRef.current = false
+		return () => {
+			unmountedRef.current = true
+		}
+	}, [])
+
+	const isLockedOut = lockoutSec > 0
+	useEffect(() => {
+		if (!isLockedOut) return
+		const timer = setInterval(() => {
+			const next = Math.ceil(getPinLockoutRemainingMs() / 1000)
+			if (!unmountedRef.current) {
+				setLockoutSec(next)
+				if (next <= 0) setError(null)
+			}
+		}, 1000)
+		return () => clearInterval(timer)
+	}, [isLockedOut])
 
 	const close = () => {
 		setPin('')
@@ -54,6 +79,7 @@ function PinSheetContent({
 	}
 
 	const handleSubmit = async () => {
+		if (busy || lockoutSec > 0) return
 		setError(null)
 		const clean = pin.trim()
 		if (!clean) {
@@ -71,42 +97,65 @@ function PinSheetContent({
 				return
 			}
 			setBusy(true)
-			const res = await setPinCode(storage, clean)
-			setBusy(false)
-			if (res.success) {
-				notify('KUROSWITCH_PIN_SET', res.message, 'success', 'CircleCheckIcon')
-				finishWithSuccess()
-			} else {
-				setError(res.message)
+			try {
+				const res = await setPinCode(storage, clean)
+				if (unmountedRef.current) return
+				if (res.success) {
+					notify(
+						'KUROSWITCH_PIN_SET',
+						res.message,
+						'success',
+						'CircleCheckIcon',
+					)
+					finishWithSuccess()
+				} else {
+					setError(res.message)
+				}
+			} finally {
+				if (!unmountedRef.current) setBusy(false)
 			}
 			return
 		}
 
 		if (mode === 'disable') {
 			setBusy(true)
-			const res = await clearPinCode(storage, clean)
-			setBusy(false)
-			if (res.success) {
-				notify(
-					'KUROSWITCH_PIN_CLEARED',
-					res.message,
-					'default',
-					'CircleCheckIcon',
-				)
-				finishWithSuccess()
-			} else {
-				setError(res.message)
+			try {
+				const res = await clearPinCode(storage, clean)
+				if (unmountedRef.current) return
+				if (res.success) {
+					notify(
+						'KUROSWITCH_PIN_CLEARED',
+						res.message,
+						'default',
+						'CircleCheckIcon',
+					)
+					finishWithSuccess()
+				} else {
+					const rem = Math.ceil(getPinLockoutRemainingMs() / 1000)
+					if (rem > 0) setLockoutSec(rem)
+					setError(res.message)
+				}
+			} finally {
+				if (!unmountedRef.current) setBusy(false)
 			}
 			return
 		}
 
 		setBusy(true)
-		const ok = await verifyAndUnlockPin(storage, clean)
-		setBusy(false)
-		if (ok) {
-			finishWithSuccess()
-		} else {
-			setError('Incorrect PIN. Try again.')
+		try {
+			const res = await verifyAndUnlockPin(storage, clean)
+			if (unmountedRef.current) return
+			if (res.ok) {
+				finishWithSuccess()
+			} else if (res.lockoutRemainingMs) {
+				const sec = Math.ceil(res.lockoutRemainingMs / 1000)
+				setLockoutSec(sec)
+				setError(`Too many failed attempts. Try again in ${sec}s.`)
+			} else {
+				setError('Incorrect PIN. Try again.')
+			}
+		} finally {
+			if (!unmountedRef.current) setBusy(false)
 		}
 	}
 
@@ -127,11 +176,18 @@ function PinSheetContent({
 
 	const buttonText = busy
 		? 'Checking...'
-		: mode === 'setup'
-			? 'Enable PIN'
-			: mode === 'disable'
-				? 'Disable PIN'
-				: 'Unlock'
+		: lockoutSec > 0
+			? `Wait ${lockoutSec}s`
+			: mode === 'setup'
+				? 'Enable PIN'
+				: mode === 'disable'
+					? 'Disable PIN'
+					: 'Unlock'
+
+	const bannerMessage =
+		lockoutSec > 0
+			? `Too many failed attempts. Try again in ${lockoutSec}s.`
+			: error
 
 	return (
 		<ActionSheet
@@ -149,12 +205,14 @@ function PinSheetContent({
 				keyboardShouldPersistTaps="handled"
 			>
 				<Stack spacing={14}>
-					{error ? <StatusBanner kind="error" message={error} /> : null}
+					{bannerMessage ? (
+						<StatusBanner kind="error" message={bannerMessage} />
+					) : null}
 
 					{mode === 'setup' && (
 						<Text variant="body-xs/medium" color="text-muted">
 							Stored locally as a salted SHA-256 hash. Unlocks stay active for 5
-							minutes or until you tap Lock Now.
+							minutes or until the app goes to the background.
 						</Text>
 					)}
 
@@ -164,7 +222,7 @@ function PinSheetContent({
 						onChange={setPin}
 						placeholder="4–16 characters..."
 						secureTextEntry
-						editable={!busy}
+						editable={!busy && lockoutSec <= 0}
 					/>
 
 					{mode === 'setup' && (
@@ -192,7 +250,10 @@ function PinSheetContent({
 							style={{ flex: 2 }}
 							loading={busy}
 							disabled={
-								busy || !pin.trim() || (mode === 'setup' && !confirmPin.trim())
+								busy ||
+								lockoutSec > 0 ||
+								!pin.trim() ||
+								(mode === 'setup' && !confirmPin.trim())
 							}
 							onPress={handleSubmit}
 						/>

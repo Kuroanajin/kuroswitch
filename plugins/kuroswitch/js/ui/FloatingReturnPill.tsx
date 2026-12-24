@@ -1,5 +1,5 @@
 import { Design } from '@valenced/discord/design'
-import { useState } from 'react'
+import { memo, useEffect, useRef, useState } from 'react'
 import { Image, Pressable, StatusBar, StyleSheet, View } from 'react-native'
 import {
 	getActiveToken,
@@ -20,41 +20,124 @@ interface FloatingReturnPillProps {
 	topOffset?: number
 }
 
-/**
- * Compact top-right pill rendered over Discord's Register / Login screens when
- * `pendingAutoCapture` is armed, allowing 1-tap return to the previous account
- * without needing to close Discord. Automatically steps aside while any toast
- * message is visible so messages are never covered or overlapped.
- */
-export function FloatingReturnPill({
-	storage,
-	topOffset = 0,
-}: FloatingReturnPillProps) {
-	storage.use()
-	useDiscordStores()
-	const toastVisible = useToastVisible()
+interface ReturnTargetSnapshot {
+	id: string
+	username: string
+	avatar: string | null
+	discriminator: string
+}
 
-	const [returning, setReturning] = useState(false)
-
-	if (toastVisible) return null
-
+function selectReturnTarget(
+	storage: JsonStorage<KuroSwitchConfig>,
+): ReturnTargetSnapshot | null {
 	const config = readConfig(storage)
 	const previousId =
 		config.pendingCaptureExcludeId ?? config.pendingReturnProfileId
 	if (!config.pendingAutoCapture && !previousId) return null
+
+	const previous = previousId ? config.profiles[previousId] : undefined
+	if (!previous?.token) return null
+
+	return {
+		id: previous.id,
+		username: previous.username,
+		avatar: previous.avatar,
+		discriminator: previous.discriminator,
+	}
+}
+
+function sameReturnTarget(
+	a: ReturnTargetSnapshot | null,
+	b: ReturnTargetSnapshot | null,
+): boolean {
+	if (a === b) return true
+	if (!a || !b) return false
+	return (
+		a.id === b.id &&
+		a.username === b.username &&
+		a.avatar === b.avatar &&
+		a.discriminator === b.discriminator
+	)
+}
+
+/**
+ * Lightweight zero-overhead gate rendered beside Discord's root ToastContainer.
+ * Subscribes selectively to return-pill fields only, and mounts ZERO store or
+ * toast listeners while no Sign In / Sign Up or Reset Session return offer is
+ * armed (99.9% of normal Discord usage).
+ */
+export const FloatingReturnPill = memo(function FloatingReturnPill({
+	storage,
+	topOffset = 0,
+}: FloatingReturnPillProps) {
+	const [target, setTarget] = useState<ReturnTargetSnapshot | null>(() =>
+		selectReturnTarget(storage),
+	)
+
+	useEffect(() => {
+		const sync = () => {
+			const next = selectReturnTarget(storage)
+			setTarget(prev => (sameReturnTarget(prev, next) ? prev : next))
+		}
+		sync()
+		return storage.subscribe(sync)
+	}, [storage])
+
+	if (!target) return null
+
+	return (
+		<FloatingReturnPillActive
+			storage={storage}
+			topOffset={topOffset}
+			previousId={target.id}
+			previousUsername={target.username}
+			previousAvatar={target.avatar}
+			previousDiscriminator={target.discriminator}
+		/>
+	)
+})
+
+interface FloatingReturnPillActiveProps {
+	storage: JsonStorage<KuroSwitchConfig>
+	topOffset: number
+	previousId: string
+	previousUsername: string
+	previousAvatar: string | null
+	previousDiscriminator: string
+}
+
+function FloatingReturnPillActive({
+	storage,
+	topOffset,
+	previousId,
+	previousUsername,
+	previousAvatar,
+	previousDiscriminator,
+}: FloatingReturnPillActiveProps) {
+	useDiscordStores()
+	const toastVisible = useToastVisible()
+
+	const [returning, setReturning] = useState(false)
+	const unmountedRef = useRef(false)
+
+	useEffect(() => {
+		unmountedRef.current = false
+		return () => {
+			unmountedRef.current = true
+		}
+	}, [])
+
+	if (toastVisible) return null
 
 	const activeUser = getActiveUser()
 	const activeToken = getActiveToken()
 	const isLoggedOut = !activeUser?.id || isLocalResetPlaceholder(activeToken)
 	if (!isLoggedOut) return null
 
-	const previous = previousId ? config.profiles[previousId] : undefined
-	if (!previous?.token) return null
-
 	const avatarUri = resolveAvatarUrl(
-		previous.id,
-		previous.avatar,
-		previous.discriminator,
+		previousId,
+		previousAvatar,
+		previousDiscriminator,
 	)
 
 	const safeTop = topOffset > 0 ? topOffset : (StatusBar.currentHeight ?? 24)
@@ -82,7 +165,7 @@ export function FloatingReturnPill({
 				)
 			}
 		} finally {
-			setReturning(false)
+			if (!unmountedRef.current) setReturning(false)
 		}
 	}
 
@@ -100,7 +183,7 @@ export function FloatingReturnPill({
 			>
 				<Pressable
 					accessibilityRole="button"
-					accessibilityLabel={`Back to ${previous.username}`}
+					accessibilityLabel={`Back to ${previousUsername}`}
 					disabled={returning}
 					onPress={handleReturn}
 					style={({ pressed }) => ({
@@ -138,7 +221,7 @@ export function FloatingReturnPill({
 						ellipsizeMode="tail"
 						style={{ color: '#FFFFFF', flexShrink: 1 }}
 					>
-						{returning ? 'Returning...' : `← Back to @${previous.username}`}
+						{returning ? 'Returning...' : `← Back to @${previousUsername}`}
 					</Text>
 				</Pressable>
 			</View>

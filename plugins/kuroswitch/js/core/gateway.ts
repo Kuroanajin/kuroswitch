@@ -98,11 +98,21 @@ function waitForLoginTokenModule(
 		const timer = setTimeout(() => finish(getLoginTokenModule()), timeoutMs)
 
 		try {
-			unsub = getModules(withProps<LoginTokenModule>('loginToken'), mod => {
-				if (mod && typeof mod.loginToken === 'function') {
-					finish(mod)
-				}
-			})
+			const returnedUnsub = getModules(
+				withProps<LoginTokenModule>('loginToken'),
+				mod => {
+					if (mod && typeof mod.loginToken === 'function') {
+						finish(mod)
+					}
+				},
+			)
+			if (settled) {
+				try {
+					returnedUnsub?.()
+				} catch {}
+			} else {
+				unsub = returnedUnsub
+			}
 		} catch {
 			finish(undefined)
 		}
@@ -149,7 +159,7 @@ export function waitForSwitchTokenModule(
 		const timer = setTimeout(() => finish(getSwitchTokenModule()), timeoutMs)
 
 		try {
-			unsub = getModules(
+			const returnedUnsub = getModules(
 				withProps<TokenSwitchModule>('switchAccountToken'),
 				mod => {
 					if (mod && typeof mod.switchAccountToken === 'function') {
@@ -157,6 +167,13 @@ export function waitForSwitchTokenModule(
 					}
 				},
 			)
+			if (settled) {
+				try {
+					returnedUnsub?.()
+				} catch {}
+			} else {
+				unsub = returnedUnsub
+			}
 		} catch {
 			finish(undefined)
 		}
@@ -381,9 +398,13 @@ export function cancelScheduledReload(): void {
 /**
  * Schedules a clean app reload after a token switch, waiting until Discord
  * emits LOGIN_SUCCESS / CONNECTION_OPEN (plus a brief persistence buffer)
- * or falling back after `maxWaitMs`. Cancels any previous pending reload.
+ * or falling back after `maxWaitMs`. Cancels any previous pending reload and
+ * aborts if the active token becomes empty/placeholder (failed switch).
  */
-export function scheduleReloadAfterSwitch(maxWaitMs = 1500): void {
+export function scheduleReloadAfterSwitch(
+	expectedUserId?: string,
+	maxWaitMs = 1500,
+): void {
 	cancelScheduledReload()
 
 	let settled = false
@@ -408,28 +429,55 @@ export function scheduleReloadAfterSwitch(maxWaitMs = 1500): void {
 		}
 	}
 
+	const hasValidSessionForReload = () =>
+		!isLocalResetPlaceholder(getActiveToken())
+
 	const runReload = () => {
 		if (settled) return
 		settled = true
 		cleanupListeners()
+		if (!hasValidSessionForReload()) {
+			cancelPendingReload = null
+			return
+		}
 		reloadDelayTimer = setTimeout(() => {
 			reloadDelayTimer = null
 			cancelPendingReload = null
-			triggerCleanReload()
+			if (hasValidSessionForReload()) {
+				triggerCleanReload()
+			}
 		}, 350)
 	}
 
 	const fallbackTimer = setTimeout(runReload, maxWaitMs)
 	cancelPendingReload = abort
 
+	// If Discord already finished switching while storage was persisting,
+	// trigger the short persistence buffer right away instead of waiting maxWaitMs.
+	if (
+		expectedUserId &&
+		getActiveUser()?.id === expectedUserId &&
+		hasValidSessionForReload()
+	) {
+		runReload()
+		return
+	}
+
+	const handleAuthEvent = () => {
+		if (!hasValidSessionForReload()) return
+		const activeId = getActiveUser()?.id
+		if (expectedUserId && activeId && activeId !== expectedUserId) return
+		runReload()
+	}
+
 	try {
 		unsubs.push(
 			onFluxEventDispatched('LOGIN_SUCCESS', payload => {
-				runReload()
+				handleAuthEvent()
 				return payload
 			}),
 			onFluxEventDispatched('CONNECTION_OPEN', payload => {
-				runReload()
+				handleAuthEvent()
 				return payload
 			}),
 		)
@@ -447,11 +495,11 @@ export function resolveAvatarUrl(
 	}
 	if (discriminator && discriminator !== '0') {
 		const index = Number.parseInt(discriminator, 10) % 5
-		if (!Number.isNaN(index)) {
+		if (!Number.isNaN(index) && index >= 0) {
 			return `https://cdn.discordapp.com/embed/avatars/${index}.png`
 		}
 	}
-	if (id) {
+	if (id && /^\d+$/.test(id)) {
 		try {
 			const index = Number((BigInt(id) >> 22n) % 6n)
 			return `https://cdn.discordapp.com/embed/avatars/${index}.png`
@@ -498,7 +546,7 @@ export async function verifyToken(
 		const res = await fetchWithTimeout(`${API_BASE}/users/@me`, {
 			headers: {
 				Authorization: cleaned,
-				'Content-Type': 'application/json',
+				Accept: 'application/json',
 			},
 		})
 
@@ -506,8 +554,16 @@ export async function verifyToken(
 			const body = (await res.json().catch(() => ({}))) as {
 				retry_after?: number
 			}
+			const headerRetry = Number.parseFloat(
+				res.headers?.get?.('retry-after') ?? '',
+			)
 			const retrySec =
-				typeof body.retry_after === 'number' ? body.retry_after : 1.5
+				typeof body.retry_after === 'number' &&
+				Number.isFinite(body.retry_after)
+					? body.retry_after
+					: Number.isFinite(headerRetry) && headerRetry > 0
+						? headerRetry
+						: 1.5
 			return {
 				status: 'ratelimited',
 				retryAfterMs: Math.ceil(retrySec * 1000),
@@ -515,8 +571,15 @@ export async function verifyToken(
 			}
 		}
 
-		if (res.status === 401 || res.status === 403) {
+		if (res.status === 401) {
 			return { status: 'invalid', message: 'Token is invalid or expired.' }
+		}
+
+		if (res.status === 403) {
+			return {
+				status: 'invalid',
+				message: 'Account requires verification or token is restricted.',
+			}
 		}
 
 		if (!res.ok) {

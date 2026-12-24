@@ -1,7 +1,7 @@
 import { ActionSheetActionCreators } from '@valenced/discord/actions'
 import { Design } from '@valenced/discord/design'
 import { Clipboard } from '@valenced/externals/react-native-clipboard'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { ScrollView, View } from 'react-native'
 import {
 	buildBackupJson,
@@ -60,14 +60,15 @@ function BackupSheetContent({
 	const [hasLocalFile, setHasLocalFile] = useState(false)
 	const [error, setError] = useState<string | null>(null)
 	const [busy, setBusy] = useState(false)
+	const unmountedRef = useRef(false)
 
 	useEffect(() => {
-		let cancelled = false
+		unmountedRef.current = false
 		void checkLocalBackupFile(pluginId).then(found => {
-			if (!cancelled) setHasLocalFile(found)
+			if (!unmountedRef.current) setHasLocalFile(found)
 		})
 		return () => {
-			cancelled = true
+			unmountedRef.current = true
 		}
 	}, [pluginId])
 
@@ -115,6 +116,7 @@ function BackupSheetContent({
 	}
 
 	const handleEncryptedExport = async () => {
+		if (busy) return
 		setError(null)
 		const err = validateExportPassword()
 		if (err) {
@@ -125,15 +127,19 @@ function BackupSheetContent({
 		setBusy(true)
 		try {
 			const { json, count } = await buildBackupJson(storage, exportPass.trim())
+			if (unmountedRef.current) return
 			copyResult(json, count, true)
 		} catch (e) {
-			setError(e instanceof Error ? e.message : 'Encryption failed.')
+			if (!unmountedRef.current) {
+				setError(e instanceof Error ? e.message : 'Encryption failed.')
+			}
 		} finally {
-			setBusy(false)
+			if (!unmountedRef.current) setBusy(false)
 		}
 	}
 
 	const handleSaveEncryptedFile = async () => {
+		if (busy) return
 		setError(null)
 		const err = validateExportPassword()
 		if (err) {
@@ -148,6 +154,7 @@ function BackupSheetContent({
 				pluginId,
 				exportPass.trim(),
 			)
+			if (unmountedRef.current) return
 			setHasLocalFile(true)
 			notify(
 				'KUROSWITCH_FILE_EXPORTED',
@@ -157,41 +164,58 @@ function BackupSheetContent({
 			)
 			close()
 		} catch (e) {
-			setError(e instanceof Error ? e.message : 'Could not save backup file.')
+			if (!unmountedRef.current) {
+				setError(e instanceof Error ? e.message : 'Could not save backup file.')
+			}
 		} finally {
-			setBusy(false)
+			if (!unmountedRef.current) setBusy(false)
 		}
 	}
 
 	const handleLoadBackupFile = async () => {
+		if (busy) return
 		setError(null)
 		setBusy(true)
-		const res = await loadBackupFromFile(pluginId)
-		setBusy(false)
-		if (res.exists && res.content?.trim()) {
-			setImportInput(res.content.trim())
-			setHasLocalFile(true)
-		} else {
-			setHasLocalFile(false)
-			setError('No saved backup file found.')
+		try {
+			const res = await loadBackupFromFile(pluginId)
+			if (unmountedRef.current) return
+			if (res.exists && res.content?.trim()) {
+				setImportInput(res.content.trim())
+				setHasLocalFile(true)
+			} else {
+				setHasLocalFile(false)
+				setError('No saved backup file found.')
+			}
+		} catch {
+			if (!unmountedRef.current) setError('Could not read saved backup file.')
+		} finally {
+			if (!unmountedRef.current) setBusy(false)
 		}
 	}
 
 	const handleDeleteBackupFile = async () => {
+		if (busy) return
 		setError(null)
 		setBusy(true)
-		await removeLocalBackupFile(pluginId)
-		setBusy(false)
-		setHasLocalFile(false)
-		notify(
-			'KUROSWITCH_FILE_DELETED',
-			'Deleted saved local backup file.',
-			'default',
-			'TrashIcon',
-		)
+		try {
+			await removeLocalBackupFile(pluginId)
+			if (unmountedRef.current) return
+			setHasLocalFile(false)
+			notify(
+				'KUROSWITCH_FILE_DELETED',
+				'Deleted saved local backup file.',
+				'default',
+				'TrashIcon',
+			)
+		} catch {
+			if (!unmountedRef.current) setError('Could not delete backup file.')
+		} finally {
+			if (!unmountedRef.current) setBusy(false)
+		}
 	}
 
 	const handlePlainExport = async () => {
+		if (busy) return
 		setError(null)
 		if (!config.allowRawTokenAccess) {
 			setError('Enable "Allow Raw Token Access" to export plaintext JSON.')
@@ -204,9 +228,12 @@ function BackupSheetContent({
 		setBusy(true)
 		try {
 			const { json, count } = await buildBackupJson(storage)
+			if (unmountedRef.current) return
 			copyResult(json, count, false)
+		} catch {
+			if (!unmountedRef.current) setError('Could not export plaintext backup.')
 		} finally {
-			setBusy(false)
+			if (!unmountedRef.current) setBusy(false)
 		}
 	}
 
@@ -214,17 +241,19 @@ function BackupSheetContent({
 		setError(null)
 		try {
 			const clip = await Clipboard.getString()
+			if (unmountedRef.current) return
 			if (!clip?.trim()) {
 				setError('Clipboard is empty.')
 				return
 			}
 			setImportInput(clip.trim())
 		} catch {
-			setError('Unable to read clipboard.')
+			if (!unmountedRef.current) setError('Unable to read clipboard.')
 		}
 	}
 
 	const handleImport = async () => {
+		if (busy) return
 		setError(null)
 		if (!importInput.trim()) {
 			setError('Paste a backup JSON or load it from clipboard.')
@@ -232,27 +261,33 @@ function BackupSheetContent({
 		}
 
 		setBusy(true)
-		const summary = await restoreBackupJson(
-			storage,
-			pluginId,
-			importInput,
-			importPass,
-			overwriteExisting,
-		)
-		setBusy(false)
-
-		if (summary.success) {
-			setImportPass('')
-			setImportInput('')
-			notify(
-				'KUROSWITCH_IMPORTED',
-				summary.message,
-				'success',
-				'CircleCheckIcon',
+		try {
+			const summary = await restoreBackupJson(
+				storage,
+				pluginId,
+				importInput,
+				importPass,
+				overwriteExisting,
 			)
-			close()
-		} else {
-			setError(summary.message)
+			if (unmountedRef.current) return
+
+			if (summary.success) {
+				setImportPass('')
+				setImportInput('')
+				notify(
+					'KUROSWITCH_IMPORTED',
+					summary.message,
+					'success',
+					'CircleCheckIcon',
+				)
+				close()
+			} else {
+				setError(summary.message)
+			}
+		} catch {
+			if (!unmountedRef.current) setError('Failed to restore backup.')
+		} finally {
+			if (!unmountedRef.current) setBusy(false)
 		}
 	}
 

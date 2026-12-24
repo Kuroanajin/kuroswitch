@@ -1,4 +1,3 @@
-import { getAssetIdByName } from '@valenced/assets'
 import Page from '@valenced/components/Page'
 import SearchInput from '@valenced/components/SearchInput'
 import TableRowAssetIcon from '@valenced/components/TableRowAssetIcon'
@@ -9,19 +8,20 @@ import { getActiveUser } from '../core/gateway'
 import {
 	cancelAutoCapture,
 	captureActiveProfile,
-	deleteProfile,
+	collectProfileTags,
+	filterProfiles,
 	formatProfileName,
 	isPinEnabled,
-	isPinUnlocked,
-	listProfiles,
 	lockPinSession,
 	readConfig,
+	removeExpiredProfiles,
 	resetActiveSession,
+	selectProfileList,
 	setConfigFlag,
 	verifyAllProfiles,
 	wipeAllData,
 } from '../core/profiles'
-import { useDiscordStores } from '../hooks/useDiscordStores'
+import { useDiscordStores, usePinUnlocked } from '../hooks/useDiscordStores'
 import { refreshYouBar } from '../integrations/youbar'
 import { openAddProfileSheet } from './AddProfileSheet'
 import { openBackupSheet } from './BackupSheet'
@@ -29,13 +29,15 @@ import { confirmDialog, notify } from './feedback'
 import { openPinSheet, requirePinUnlocked } from './PinSheet'
 import {
 	describeProfile,
+	getCachedAssetId,
 	ProfileAvatar,
 	ProfileHeadline,
 	SortModeBar,
+	TagFilterBar,
 } from './ProfileBadge'
 import { openProfileEditorSheet } from './ProfileEditorSheet'
 import { openSwitcherSheet } from './SwitcherSheet'
-import { runSwitchFlow } from './switchFlow'
+import { confirmRemoveProfile, runSwitchFlow } from './switchFlow'
 import type { PluginSettingsComponent } from '@valenced/plugins/types'
 import type { ComponentProps } from 'react'
 import type {
@@ -69,28 +71,66 @@ export default function SettingsScreen({
 	const config = readConfig(storage)
 	const activeUser = getActiveUser()
 	const activeId = activeUser?.id
-	const profiles = listProfiles(storage)
+	const activeUsername = activeUser?.username
+	const activeGlobalName = activeUser?.globalName
+	const activeAvatar = activeUser?.avatar
+
+	const profiles = useMemo(
+		() =>
+			selectProfileList(
+				{
+					profiles: config.profiles,
+					order: config.order,
+					sortMode: config.sortMode,
+					preferUsername: config.preferUsername,
+				},
+				activeId
+					? {
+							id: activeId,
+							username: activeUsername ?? '',
+							globalName: activeGlobalName,
+							avatar: activeAvatar,
+						}
+					: undefined,
+			),
+		[
+			config.profiles,
+			config.order,
+			config.sortMode,
+			config.preferUsername,
+			activeId,
+			activeUsername,
+			activeGlobalName,
+			activeAvatar,
+		],
+	)
 
 	const isActiveSaved = Boolean(activeId && config.profiles[activeId]?.token)
 	const verifiableCount = profiles.length
+	const expiredCount = useMemo(
+		() => profiles.filter(p => p.health === 'invalid').length,
+		[profiles],
+	)
+	const tags = useMemo(() => collectProfileTags(profiles), [profiles])
 
 	const [search, setSearch] = useState('')
+	const [activeTag, setActiveTag] = useState<string | null>(null)
 	const [capturing, setCapturing] = useState(false)
 	const [switchingId, setSwitchingId] = useState<string | null>(null)
 	const [lastVerifyNote, setLastVerifyNote] = useState<string | null>(null)
-	const [, setPinTick] = useState(0)
 	const [checkProgress, setCheckProgress] = useState<BulkCheckProgress | null>(
 		null,
 	)
 
 	const pinEnabled = isPinEnabled(storage)
-	const pinUnlocked = isPinUnlocked(storage)
+	const pinUnlocked = usePinUnlocked(storage)
 	const vaultLocked = pinEnabled && !pinUnlocked
 	const editIcon =
-		getAssetIdByName('PencilIcon') ?? getAssetIdByName('MoreHorizontalIcon')
-	const trashIcon = getAssetIdByName('TrashIcon')
+		getCachedAssetId('PencilIcon') ?? getCachedAssetId('MoreHorizontalIcon')
+	const trashIcon = getCachedAssetId('TrashIcon')
 
 	const unmountedRef = useRef(false)
+	const cancelVerifyRef = useRef(false)
 	useEffect(() => {
 		unmountedRef.current = false
 		if (!storage.loaded) {
@@ -98,25 +138,27 @@ export default function SettingsScreen({
 		}
 		return () => {
 			unmountedRef.current = true
+			cancelVerifyRef.current = true
 		}
 	}, [storage])
 
-	const filteredProfiles = useMemo(() => {
-		const term = search.trim().toLowerCase()
-		if (!term) return profiles
-		return profiles.filter(
-			p =>
-				p.username.toLowerCase().includes(term) ||
-				p.displayName.toLowerCase().includes(term) ||
-				(p.label?.toLowerCase().includes(term) ?? false) ||
-				(p.memo?.toLowerCase().includes(term) ?? false),
-		)
-	}, [profiles, search])
+	useEffect(() => {
+		if (
+			activeTag &&
+			!tags.some(t => t.label.toLowerCase() === activeTag.toLowerCase())
+		) {
+			setActiveTag(null)
+		}
+	}, [activeTag, tags])
+
+	const filteredProfiles = useMemo(
+		() => filterProfiles(profiles, search, activeTag),
+		[profiles, search, activeTag],
+	)
 
 	const handleDirectSwitch = (profile: Profile) => {
 		if (profile.id === activeId || switchingId) return
 		requirePinUnlocked(storage, () => {
-			setPinTick(t => t + 1)
 			runSwitchFlow({
 				storage,
 				pluginId,
@@ -155,6 +197,7 @@ export default function SettingsScreen({
 
 	const handleBulkVerify = async () => {
 		if (checkProgress || verifiableCount === 0) return
+		cancelVerifyRef.current = false
 		setCheckProgress({ completed: 0, total: verifiableCount, username: '' })
 
 		try {
@@ -162,12 +205,23 @@ export default function SettingsScreen({
 				onProgress: p => {
 					if (!unmountedRef.current) setCheckProgress(p)
 				},
-				isCancelled: () => unmountedRef.current,
+				isCancelled: () => unmountedRef.current || cancelVerifyRef.current,
 			})
 
-			if (summary.cancelled) return
+			const checkedCount = summary.valid + summary.invalid + summary.error
+			if (summary.cancelled) {
+				if (!unmountedRef.current) {
+					const cancelNote =
+						checkedCount > 0
+							? `Verification cancelled (${checkedCount} checked: ${summary.valid} ok, ${summary.invalid} expired).`
+							: 'Verification cancelled.'
+					setLastVerifyNote(cancelNote)
+					notify('KUROSWITCH_BULK_VERIFY', cancelNote, 'default')
+				}
+				return
+			}
 
-			const summaryText = `Verified ${verifiableCount}: ${summary.valid} ok, ${summary.invalid} expired, ${summary.error} failed.`
+			const summaryText = `Verified ${checkedCount}: ${summary.valid} ok, ${summary.invalid} expired, ${summary.error} failed.`
 			if (!unmountedRef.current) setLastVerifyNote(summaryText)
 
 			const hasIssues = summary.invalid > 0 || summary.error > 0
@@ -190,28 +244,28 @@ export default function SettingsScreen({
 	}
 
 	const handleRemoveProfile = (profile: Profile) => {
-		const execute = async () => {
-			await deleteProfile(storage, pluginId, profile.id)
-			notify(
-				'KUROSWITCH_REMOVED',
-				`Removed @${profile.username}.`,
-				'default',
-				'TrashIcon',
-			)
-		}
+		confirmRemoveProfile(storage, pluginId, profile)
+	}
 
-		if (!config.confirmRemoval) {
-			void execute()
-			return
-		}
-
+	const handleRemoveExpired = () => {
+		if (expiredCount === 0) return
 		confirmDialog({
-			key: `kuroswitch-remove-${profile.id}`,
-			title: 'Remove Profile',
-			message: `Remove @${profile.username} from KuroSwitch?`,
-			confirmLabel: 'Remove',
+			key: 'kuroswitch-remove-expired',
+			title: 'Remove Expired Profiles',
+			message: `Remove ${expiredCount} expired profile${expiredCount === 1 ? '' : 's'} from KuroSwitch?`,
+			confirmLabel: `Remove (${expiredCount})`,
 			destructive: true,
-			onConfirm: execute,
+			onConfirm: async () => {
+				const removed = await removeExpiredProfiles(storage, pluginId)
+				if (removed > 0) {
+					notify(
+						'KUROSWITCH_EXPIRED_CLEANED',
+						`Removed ${removed} expired profile${removed === 1 ? '' : 's'}.`,
+						'default',
+						'TrashIcon',
+					)
+				}
+			},
 		})
 	}
 
@@ -240,7 +294,6 @@ export default function SettingsScreen({
 		requirePinUnlocked(
 			storage,
 			() => {
-				setPinTick(t => t + 1)
 				confirmDialog({
 					key: 'kuroswitch-wipe-all',
 					title: 'Wipe All KuroSwitch Data',
@@ -251,7 +304,6 @@ export default function SettingsScreen({
 					onConfirm: async () => {
 						await wipeAllData(storage, pluginId)
 						refreshYouBar()
-						setPinTick(t => t + 1)
 						notify(
 							'KUROSWITCH_WIPED',
 							'All KuroSwitch data wiped.',
@@ -285,11 +337,7 @@ export default function SettingsScreen({
 								<Button
 									variant="primary"
 									text="Unlock KuroSwitch"
-									onPress={() =>
-										openPinSheet(storage, 'unlock', {
-											onSuccess: () => setPinTick(t => t + 1),
-										})
-									}
+									onPress={() => openPinSheet(storage, 'unlock')}
 								/>
 							</Stack>
 						</Card>
@@ -352,7 +400,6 @@ export default function SettingsScreen({
 									style={{ flex: 1 }}
 									onPress={() =>
 										requirePinUnlocked(storage, () => {
-											setPinTick(t => t + 1)
 											openSwitcherSheet(storage, pluginId)
 										})
 									}
@@ -399,7 +446,7 @@ export default function SettingsScreen({
 						</TableRowGroup>
 					)}
 
-					{profiles.length >= 5 && (
+					{(profiles.length >= 5 || search.length > 0) && (
 						<SearchInput
 							value={search}
 							onChange={setSearch}
@@ -407,6 +454,15 @@ export default function SettingsScreen({
 							size="md"
 							isClearable
 							onClear={() => setSearch('')}
+						/>
+					)}
+
+					{tags.length > 0 && (
+						<TagFilterBar
+							tags={tags}
+							activeTag={activeTag}
+							totalCount={profiles.length}
+							onChange={setActiveTag}
 						/>
 					)}
 
@@ -526,8 +582,31 @@ export default function SettingsScreen({
 									lastVerifyNote ??
 									'Checks validity with rate-limit protection and refreshes avatars'
 								}
+								trailing={
+									checkProgress ? (
+										<Button
+											size="sm"
+											variant="secondary"
+											text="Cancel"
+											onPress={() => {
+												cancelVerifyRef.current = true
+											}}
+										/>
+									) : undefined
+								}
 								disabled={checkProgress !== null}
 								onPress={handleBulkVerify}
+							/>
+						)}
+
+						{expiredCount > 0 && (
+							<TableRow
+								icon={<TableRowAssetIcon variant="danger" name="TrashIcon" />}
+								label={`Remove Expired Profiles (${expiredCount})`}
+								subLabel="Delete all accounts marked EXPIRED in one tap"
+								variant="danger"
+								disabled={checkProgress !== null}
+								onPress={handleRemoveExpired}
 							/>
 						)}
 					</TableRowGroup>
@@ -540,7 +619,6 @@ export default function SettingsScreen({
 							value={config.youBarShortcut}
 							onValueChange={value => {
 								void setConfigFlag(storage, pluginId, 'youBarShortcut', value)
-								refreshYouBar()
 							}}
 						/>
 						<TableSwitchRow
@@ -600,7 +678,6 @@ export default function SettingsScreen({
 										text="Lock Now"
 										onPress={() => {
 											lockPinSession()
-											setPinTick(t => t + 1)
 											notify(
 												'KUROSWITCH_LOCKED',
 												'KuroSwitch locked.',
@@ -612,10 +689,22 @@ export default function SettingsScreen({
 								) : undefined
 							}
 							onPress={() =>
-								openPinSheet(storage, pinEnabled ? 'disable' : 'setup', {
-									onSuccess: () => setPinTick(t => t + 1),
-								})
+								openPinSheet(storage, pinEnabled ? 'disable' : 'setup')
 							}
+						/>
+						<TableSwitchRow
+							icon={<TableRowAssetIcon name="ShieldUserIcon" />}
+							label="Verify Before Switch"
+							subLabel="Check token validity before switching to avoid surprise logouts"
+							value={config.verifyBeforeSwitch}
+							onValueChange={value => {
+								void setConfigFlag(
+									storage,
+									pluginId,
+									'verifyBeforeSwitch',
+									value,
+								)
+							}}
 						/>
 						<TableSwitchRow
 							icon={<TableRowAssetIcon name="CopyIcon" />}
@@ -697,12 +786,27 @@ export default function SettingsScreen({
 							subLabel="Allow copying tokens & plaintext exports"
 							value={config.allowRawTokenAccess}
 							onValueChange={value => {
-								void setConfigFlag(
-									storage,
-									pluginId,
-									'allowRawTokenAccess',
-									value,
-								)
+								if (value) {
+									requirePinUnlocked(
+										storage,
+										() => {
+											void setConfigFlag(
+												storage,
+												pluginId,
+												'allowRawTokenAccess',
+												true,
+											)
+										},
+										'Enter PIN to enable raw token access',
+									)
+								} else {
+									void setConfigFlag(
+										storage,
+										pluginId,
+										'allowRawTokenAccess',
+										false,
+									)
+								}
 							}}
 						/>
 					</TableRowGroup>
@@ -717,7 +821,6 @@ export default function SettingsScreen({
 								requirePinUnlocked(
 									storage,
 									() => {
-										setPinTick(t => t + 1)
 										openBackupSheet(storage, pluginId, 'export')
 									},
 									'Enter PIN to access encrypted backups',

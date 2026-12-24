@@ -1,30 +1,32 @@
-import { getAssetIdByName } from '@valenced/assets'
 import SearchInput from '@valenced/components/SearchInput'
 import { ActionSheetActionCreators } from '@valenced/discord/actions'
 import { Design } from '@valenced/discord/design'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { ScrollView, View } from 'react-native'
 import { getActiveUser } from '../core/gateway'
 import {
 	captureActiveProfile,
-	deleteProfile,
+	collectProfileTags,
+	filterProfiles,
 	formatProfileName,
-	listProfiles,
 	readConfig,
+	selectProfileList,
 	setConfigFlag,
 } from '../core/profiles'
 import { useDiscordStores } from '../hooks/useDiscordStores'
 import { openAddProfileSheet } from './AddProfileSheet'
-import { confirmDialog, notify } from './feedback'
+import { notify } from './feedback'
 import {
 	describeProfile,
+	getCachedAssetId,
 	ProfileAvatar,
 	ProfileHeadline,
 	SheetCloseButton,
 	SortModeBar,
+	TagFilterBar,
 } from './ProfileBadge'
 import { openProfileEditorSheet } from './ProfileEditorSheet'
-import { runSwitchFlow } from './switchFlow'
+import { confirmRemoveProfile, runSwitchFlow } from './switchFlow'
 import type { JsonStorage } from '@valenced/json-storage'
 import type { KuroSwitchConfig, Profile } from '../core/schema'
 
@@ -59,25 +61,69 @@ function SwitcherSheetContent({ storage, pluginId }: SwitcherSheetProps) {
 	const [switchingId, setSwitchingId] = useState<string | null>(null)
 	const [capturing, setCapturing] = useState(false)
 	const [query, setQuery] = useState('')
+	const [activeTag, setActiveTag] = useState<string | null>(null)
+	const unmountedRef = useRef(false)
+
+	useEffect(() => {
+		unmountedRef.current = false
+		return () => {
+			unmountedRef.current = true
+		}
+	}, [])
 
 	const config = readConfig(storage)
 	const activeUser = getActiveUser()
 	const activeId = activeUser?.id
-	const profiles = listProfiles(storage)
+	const activeUsername = activeUser?.username
+	const activeGlobalName = activeUser?.globalName
+	const activeAvatar = activeUser?.avatar
+
+	const profiles = useMemo(
+		() =>
+			selectProfileList(
+				{
+					profiles: config.profiles,
+					order: config.order,
+					sortMode: config.sortMode,
+					preferUsername: config.preferUsername,
+				},
+				activeId
+					? {
+							id: activeId,
+							username: activeUsername ?? '',
+							globalName: activeGlobalName,
+							avatar: activeAvatar,
+						}
+					: undefined,
+			),
+		[
+			config.profiles,
+			config.order,
+			config.sortMode,
+			config.preferUsername,
+			activeId,
+			activeUsername,
+			activeGlobalName,
+			activeAvatar,
+		],
+	)
+	const tags = useMemo(() => collectProfileTags(profiles), [profiles])
+
+	useEffect(() => {
+		if (
+			activeTag &&
+			!tags.some(t => t.label.toLowerCase() === activeTag.toLowerCase())
+		) {
+			setActiveTag(null)
+		}
+	}, [activeTag, tags])
 
 	const isActiveSaved = Boolean(activeId && config.profiles[activeId]?.token)
 
-	const visibleProfiles = useMemo(() => {
-		const term = query.trim().toLowerCase()
-		if (!term) return profiles
-		return profiles.filter(
-			p =>
-				p.username.toLowerCase().includes(term) ||
-				p.displayName.toLowerCase().includes(term) ||
-				(p.label?.toLowerCase().includes(term) ?? false) ||
-				(p.memo?.toLowerCase().includes(term) ?? false),
-		)
-	}, [profiles, query])
+	const visibleProfiles = useMemo(
+		() => filterProfiles(profiles, query, activeTag),
+		[profiles, query, activeTag],
+	)
 
 	const close = () => {
 		ActionSheetActionCreators.hideActionSheet(SHEET_KEY)
@@ -89,7 +135,11 @@ function SwitcherSheetContent({ storage, pluginId }: SwitcherSheetProps) {
 			storage,
 			pluginId,
 			target: profile,
-			onBusyChange: busy => setSwitchingId(busy ? profile.id : null),
+			onBusyChange: busy => {
+				if (!unmountedRef.current) {
+					setSwitchingId(busy ? profile.id : null)
+				}
+			},
 		})
 	}
 
@@ -104,40 +154,25 @@ function SwitcherSheetContent({ storage, pluginId }: SwitcherSheetProps) {
 				res.success ? 'success' : 'critical',
 				res.success ? 'CircleCheckIcon' : 'CircleXIcon',
 			)
+		} catch {
+			notify(
+				'KUROSWITCH_CAPTURE',
+				'Could not save current session.',
+				'critical',
+				'CircleXIcon',
+			)
 		} finally {
-			setCapturing(false)
+			if (!unmountedRef.current) setCapturing(false)
 		}
 	}
 
 	const handleRemove = (profile: Profile) => {
-		const execute = async () => {
-			await deleteProfile(storage, pluginId, profile.id)
-			notify(
-				'KUROSWITCH_REMOVED',
-				`Removed @${profile.username}.`,
-				'default',
-				'TrashIcon',
-			)
-		}
-
-		if (!config.confirmRemoval) {
-			void execute()
-			return
-		}
-
-		confirmDialog({
-			key: `kuroswitch-remove-${profile.id}`,
-			title: 'Remove Profile',
-			message: `Remove @${profile.username} from KuroSwitch?`,
-			confirmLabel: 'Remove',
-			destructive: true,
-			onConfirm: execute,
-		})
+		confirmRemoveProfile(storage, pluginId, profile)
 	}
 
 	const editIcon =
-		getAssetIdByName('PencilIcon') ?? getAssetIdByName('MoreHorizontalIcon')
-	const trashIcon = getAssetIdByName('TrashIcon')
+		getCachedAssetId('PencilIcon') ?? getCachedAssetId('MoreHorizontalIcon')
+	const trashIcon = getCachedAssetId('TrashIcon')
 	const subtitle =
 		profiles.length >= 2 && config.youBarShortcut && config.rememberLastProfile
 			? 'Tap to switch • Hold YouBar icon to Quick Flip'
@@ -161,7 +196,7 @@ function SwitcherSheetContent({ storage, pluginId }: SwitcherSheetProps) {
 				keyboardShouldPersistTaps="handled"
 			>
 				<Stack spacing={14}>
-					{profiles.length >= 4 && (
+					{(profiles.length >= 4 || query.length > 0) && (
 						<SearchInput
 							value={query}
 							onChange={setQuery}
@@ -169,6 +204,15 @@ function SwitcherSheetContent({ storage, pluginId }: SwitcherSheetProps) {
 							size="md"
 							isClearable
 							onClear={() => setQuery('')}
+						/>
+					)}
+
+					{tags.length > 0 && (
+						<TagFilterBar
+							tags={tags}
+							activeTag={activeTag}
+							totalCount={profiles.length}
+							onChange={setActiveTag}
 						/>
 					)}
 
@@ -192,7 +236,7 @@ function SwitcherSheetContent({ storage, pluginId }: SwitcherSheetProps) {
 								subLabel={
 									profiles.length === 0
 										? 'Capture your current session or add another profile below.'
-										: 'Adjust your search query.'
+										: 'Try a different search or tag filter.'
 								}
 							/>
 						) : (

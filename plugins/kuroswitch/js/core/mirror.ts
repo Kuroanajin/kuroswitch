@@ -1,7 +1,8 @@
 import { exists, readFile, rm, writeFile } from '@valenced/modules/native/fs'
 import { pluginStorageDirFor } from '@valenced/plugins/constants'
-import { DefaultConfig } from './schema'
+import { normalizeTagColor } from './profileState'
 import { formatSafeError } from './security'
+import { ensureConfigLoaded, mutateConfig, readConfig } from './storageQueue'
 import type { JsonStorage } from '@valenced/json-storage'
 import type { KuroSwitchConfig, Profile } from './schema'
 
@@ -32,7 +33,7 @@ export function writeDiskMirror(
 	pluginId: string,
 	storage: JsonStorage<KuroSwitchConfig>,
 ): Promise<void> {
-	const current = { ...DefaultConfig, ...storage.cache }
+	const current = readConfig(storage)
 	if (!current.diskMirror) return Promise.resolve()
 
 	const savedProfiles: Record<string, Profile> = {}
@@ -40,7 +41,8 @@ export function writeDiskMirror(
 		const legacyBot = (profile as Profile & { isBot?: boolean }).isBot === true
 		if (
 			profile?.id &&
-			profile.token &&
+			typeof profile.token === 'string' &&
+			profile.token.includes('.') &&
 			!legacyBot &&
 			!/^Bot\s+/i.test(profile.token.trim())
 		) {
@@ -66,17 +68,78 @@ export function writeDiskMirror(
 	})
 }
 
+function sanitizeMirrorProfile(profile: Profile | undefined): Profile | null {
+	if (!profile || typeof profile !== 'object') return null
+	const legacyBot = (profile as Profile & { isBot?: boolean }).isBot === true
+	const id = typeof profile.id === 'string' ? profile.id.trim() : ''
+	const username =
+		typeof profile.username === 'string' ? profile.username.trim() : ''
+	const token = typeof profile.token === 'string' ? profile.token.trim() : ''
+	if (
+		!id ||
+		!username ||
+		!token.includes('.') ||
+		legacyBot ||
+		/^Bot\s+/i.test(token)
+	) {
+		return null
+	}
+	const label =
+		typeof profile.label === 'string' && profile.label.trim()
+			? profile.label.trim()
+			: undefined
+	const memo =
+		typeof profile.memo === 'string' && profile.memo.trim()
+			? profile.memo.trim()
+			: undefined
+
+	return {
+		id,
+		username,
+		discriminator:
+			typeof profile.discriminator === 'string' && profile.discriminator
+				? profile.discriminator
+				: '0',
+		avatar: typeof profile.avatar === 'string' ? profile.avatar : null,
+		displayName:
+			typeof profile.displayName === 'string' && profile.displayName.trim()
+				? profile.displayName.trim()
+				: username,
+		token,
+		addedAt:
+			typeof profile.addedAt === 'number' && Number.isFinite(profile.addedAt)
+				? profile.addedAt
+				: Date.now(),
+		updatedAt:
+			typeof profile.updatedAt === 'number' &&
+			Number.isFinite(profile.updatedAt)
+				? profile.updatedAt
+				: undefined,
+		lastUsedAt:
+			typeof profile.lastUsedAt === 'number' &&
+			Number.isFinite(profile.lastUsedAt)
+				? profile.lastUsedAt
+				: undefined,
+		label,
+		labelColor: label ? normalizeTagColor(profile.labelColor) : undefined,
+		memo,
+		health: profile.health,
+		checkedAt: profile.checkedAt,
+	}
+}
+
 /**
  * Reconciles storage and disk mirror at startup:
- * - Restores any profiles found on disk that are missing in JsonStorage.
- * - Seeds/refreshes the disk mirror if JsonStorage has profiles not yet mirrored.
+ * - Restores any valid profiles found on disk that are missing in JsonStorage.
+ * - Cleans invalid/legacy-bot records from disk and seeds/refreshes the mirror
+ *   if JsonStorage holds profiles not yet mirrored.
  */
 export async function reconcileDiskMirror(
 	pluginId: string,
 	storage: JsonStorage<KuroSwitchConfig>,
 ): Promise<number> {
-	const current = { ...DefaultConfig, ...(await storage.get()) }
-	if (!current.diskMirror) return 0
+	const initial = await ensureConfigLoaded(storage)
+	if (!initial.diskMirror) return 0
 
 	const path = getMirrorPath(pluginId)
 	let restored = 0
@@ -89,74 +152,75 @@ export async function reconcileDiskMirror(
 				const parsed = JSON.parse(raw) as Partial<DiskMirrorDocument>
 				const diskProfiles = parsed.profiles
 				if (diskProfiles && typeof diskProfiles === 'object') {
-					const mergedProfiles: Record<string, Profile> = {
-						...(current.profiles ?? {}),
-					}
-					const mergedOrder = [...(current.order ?? [])]
+					const validDiskProfiles = new Map<string, Profile>()
 					const diskOrder = Array.isArray(parsed.order)
 						? parsed.order
 						: Object.keys(diskProfiles)
 
-					const absorb = (profile: Profile | undefined) => {
-						const legacyBot =
-							(profile as (Profile & { isBot?: boolean }) | undefined)
-								?.isBot === true
-						if (
-							!profile?.id ||
-							!profile.token ||
-							!profile.username ||
-							legacyBot ||
-							/^Bot\s+/i.test(profile.token.trim())
-						) {
+					const absorb = (rawProfile: Profile | undefined) => {
+						const clean = sanitizeMirrorProfile(rawProfile)
+						if (!clean) {
+							if (rawProfile) mirrorNeedsWrite = true
 							return
 						}
-						if (!mergedProfiles[profile.id]) {
-							mergedProfiles[profile.id] = profile
-							if (!mergedOrder.includes(profile.id)) {
-								mergedOrder.push(profile.id)
-							}
-							restored++
+						if (!validDiskProfiles.has(clean.id)) {
+							validDiskProfiles.set(clean.id, clean)
 						}
 					}
 
 					for (const id of diskOrder) absorb(diskProfiles[id])
 					for (const profile of Object.values(diskProfiles)) absorb(profile)
 
-					if (restored > 0) {
-						// Re-read the latest storage state right before writing so startup
-						// reconciliation never overwrites concurrent flag updates (PIN,
-						// auto-capture, sortMode, etc.).
-						const latest = { ...DefaultConfig, ...(storage.cache ?? {}) }
-						const finalProfiles: Record<string, Profile> = {
-							...mergedProfiles,
-							...(latest.profiles ?? {}),
+					const merged = await mutateConfig(storage, current => {
+						if (!current.diskMirror) {
+							return { next: null, result: { restored: 0, needsMirror: false } }
 						}
-						const finalOrder = [...(latest.order ?? [])]
-						for (const id of mergedOrder) {
-							if (finalProfiles[id] && !finalOrder.includes(id)) {
-								finalOrder.push(id)
+
+						const finalProfiles: Record<string, Profile> = {
+							...(current.profiles ?? {}),
+						}
+						const finalOrder = [...(current.order ?? [])]
+						let addedCount = 0
+
+						for (const [id, profile] of validDiskProfiles) {
+							if (!finalProfiles[id]) {
+								finalProfiles[id] = profile
+								if (!finalOrder.includes(id)) {
+									finalOrder.push(id)
+								}
+								addedCount++
 							}
 						}
-						await storage.set(
-							{
-								...latest,
-								profiles: finalProfiles,
-								order: finalOrder,
-							},
-							true,
-						)
-					}
 
-					// Check whether JsonStorage holds profiles missing from disk.
-					for (const [id, profile] of Object.entries(mergedProfiles)) {
-						if (profile.token && !diskProfiles[id]) {
-							mirrorNeedsWrite = true
-							break
+						let storageAheadOfDisk = false
+						for (const [id, profile] of Object.entries(finalProfiles)) {
+							if (profile?.token && !validDiskProfiles.has(id)) {
+								storageAheadOfDisk = true
+								break
+							}
 						}
-					}
+
+						return {
+							next:
+								addedCount > 0
+									? {
+											...current,
+											profiles: finalProfiles,
+											order: finalOrder,
+										}
+									: null,
+							result: {
+								restored: addedCount,
+								needsMirror: storageAheadOfDisk,
+							},
+						}
+					})
+
+					restored = merged.restored
+					if (merged.needsMirror) mirrorNeedsWrite = true
 				}
 			}
-		} else if (Object.values(current.profiles).some(p => Boolean(p?.token))) {
+		} else if (Object.values(initial.profiles).some(p => Boolean(p?.token))) {
 			mirrorNeedsWrite = true
 		}
 	} catch (error) {

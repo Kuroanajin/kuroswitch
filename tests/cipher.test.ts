@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test'
-import { createHash, createHmac } from 'node:crypto'
+import { createHash, createHmac, pbkdf2Sync } from 'node:crypto'
 import {
 	base64ToBytes,
 	bytesToBase64,
@@ -59,24 +59,66 @@ describe('KuroSwitch cipher (midstate-accelerated & Hermes-safe)', () => {
 			'ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43',
 		)
 
-		// Verify multi-chunk (>1000 iterations) async equivalence against sync
-		const sync2500 = pbkdf2Sha256(pass, salt, 2500, 64)
-		const async2500 = await pbkdf2Sha256Async(pass, salt, 2500, 64)
-		expect(toHex(async2500)).toBe(toHex(sync2500))
+		// Verify RFC 6070 4096-iteration vector and non-32-byte key lengths against Node crypto
+		const expected4096 = pbkdf2Sync(
+			'password',
+			'salt',
+			4096,
+			32,
+			'sha256',
+		).toString('hex')
+		expect(toHex(pbkdf2Sha256(pass, salt, 4096, 32))).toBe(expected4096)
+
+		// Verify multi-chunk (>1000 iterations) async equivalence + >64-byte password
+		const longPass = utf8Encode('p'.repeat(90))
+		const longSalt = utf8Encode('0123456789abcdef')
+		const expectedNode64 = pbkdf2Sync(
+			longPass,
+			longSalt,
+			2500,
+			64,
+			'sha256',
+		).toString('hex')
+		const sync2500 = pbkdf2Sha256(longPass, longSalt, 2500, 64)
+		const async2500 = await pbkdf2Sha256Async(longPass, longSalt, 2500, 64)
+		expect(toHex(sync2500)).toBe(expectedNode64)
+		expect(toHex(async2500)).toBe(expectedNode64)
+
+		// Verify single-iteration and non-block-aligned output lengths (20 bytes)
+		const expected20 = pbkdf2Sync('k', 's', 1, 20, 'sha256').toString('hex')
+		expect(toHex(pbkdf2Sha256(utf8Encode('k'), utf8Encode('s'), 1, 20))).toBe(
+			expected20,
+		)
 	})
 
-	it('round-trips UTF-8 strings (including 4-byte emoji) and Base64', () => {
+	it('round-trips UTF-8 strings (including 4-byte emoji & >4096-char payloads) and Base64', () => {
 		for (const sample of [
 			'',
 			'a',
 			'ab',
 			'abc',
 			'KuroSwitch 🔐 日本語 — café — 🚀✨',
+			'KuroSwitch🔥'.repeat(600),
 		]) {
 			const encoded = utf8Encode(sample)
 			expect(utf8Decode(encoded)).toBe(sample)
 			expect(utf8Decode(base64ToBytes(bytesToBase64(encoded)))).toBe(sample)
 		}
+
+		// Malformed or truncated UTF-8 yields replacement chars instead of throwing
+		expect(utf8Decode(new Uint8Array([0xc2]))).toBe('\ufffd')
+		expect(utf8Decode(new Uint8Array([0xe2, 0x82]))).toBe('\ufffd')
+		expect(utf8Decode(new Uint8Array([0xf0, 0x9f, 0x94]))).toBe('\ufffd')
+		expect(utf8Decode(new Uint8Array([0xff, 0x41]))).toBe('\ufffdA')
+
+		// Strict Base64 validation rejects misplaced padding and invalid bytes
+		expect(base64ToBytes('')).toEqual(new Uint8Array(0))
+		expect(() => base64ToBytes('abc')).toThrow('Invalid base64 payload')
+		expect(() => base64ToBytes('====')).toThrow('Invalid base64 character')
+		expect(() => base64ToBytes('A=AA')).toThrow('Invalid base64 character')
+		expect(() => base64ToBytes('AA=A')).toThrow('Invalid base64 character')
+		expect(() => base64ToBytes('AA==AA==')).toThrow('Invalid base64 character')
+		expect(() => base64ToBytes('AB$D')).toThrow('Invalid base64 character')
 	})
 
 	it('cross-decrypts sync and async encrypted vaults cleanly', async () => {
@@ -131,6 +173,8 @@ describe('KuroSwitch cipher (midstate-accelerated & Hermes-safe)', () => {
 		expect(await verifyPinAsync(' 2580 ', digestA)).toBe(true)
 		expect(await verifyPinAsync('0000', digestA)).toBe(false)
 		expect(await verifyPinAsync('2580', 'invalid-digest')).toBe(false)
+		const badIterDigest = digestA.replace(/^v1:\d+:/, 'v1:1500abc:')
+		expect(await verifyPinAsync('2580', badIterDigest)).toBe(false)
 	})
 
 	it('zeroes typed-array buffers and redacts Discord tokens from log/error strings', () => {

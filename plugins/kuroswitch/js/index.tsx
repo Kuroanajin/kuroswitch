@@ -2,18 +2,27 @@ import { AppState } from 'react-native'
 import { cancelScheduledReload, getActiveUser } from './core/gateway'
 import { reconcileDiskMirror } from './core/mirror'
 import {
+	isPinEnabled,
+	isPinUnlocked,
 	lockPinSession,
 	purgeLegacyBotProfiles,
 	quickFlipProfile,
 	readConfig,
+	resolveQuickFlipTarget,
+	subscribePinSession,
 } from './core/profiles'
 import { DefaultConfig } from './core/schema'
+import { formatSafeError } from './core/security'
 import { attachAutoCapture } from './integrations/autoCapture'
 import { attachNotificationIsolation } from './integrations/notifications'
 import { attachProfileTabTrigger } from './integrations/profileTab'
 import { attachReturnOverlay } from './integrations/returnOverlay'
 import { attachYouBarShortcut } from './integrations/youbar'
-import { cancelPendingClipboardWipes, notify } from './ui/feedback'
+import {
+	cancelPendingClipboardWipes,
+	dismissKuroSwitchSheets,
+	notify,
+} from './ui/feedback'
 import { requirePinUnlocked } from './ui/PinSheet'
 import SettingsScreen from './ui/SettingsScreen'
 import { openSwitcherSheet } from './ui/SwitcherSheet'
@@ -47,6 +56,13 @@ export default plugin<{ jsonStorage: KuroSwitchConfig }>({
 					)
 				}
 			})
+			.catch(error => {
+				logger.error(
+					`[KuroSwitch] Startup vault reconciliation failed: ${formatSafeError(error)}`,
+				)
+			})
+
+		let quickFlipInFlight = false
 
 		const openSwitcher = () => {
 			requirePinUnlocked(jsonStorage, () => {
@@ -55,7 +71,9 @@ export default plugin<{ jsonStorage: KuroSwitchConfig }>({
 		}
 
 		const handleQuickFlip = () => {
+			if (quickFlipInFlight) return
 			requirePinUnlocked(jsonStorage, () => {
+				if (quickFlipInFlight) return
 				const config = readConfig(jsonStorage)
 				const activeId = getActiveUser()?.id
 				// If current account is unsaved, open the switcher so the user gets the Save & Switch guard.
@@ -63,38 +81,60 @@ export default plugin<{ jsonStorage: KuroSwitchConfig }>({
 					openSwitcherSheet(jsonStorage, pluginId)
 					return
 				}
-				const target =
-					config.rememberLastProfile && config.lastActiveId
-						? config.profiles[config.lastActiveId]
-						: undefined
-				if (target?.health === 'invalid') {
+				const target = resolveQuickFlipTarget(jsonStorage)
+				if (
+					!target ||
+					target.health === 'invalid' ||
+					config.verifyBeforeSwitch
+				) {
 					openSwitcherSheet(jsonStorage, pluginId)
 					return
 				}
 
-				void quickFlipProfile(jsonStorage, pluginId).then(result => {
-					if (result.switched && result.profile) {
-						notify(
-							'KUROSWITCH_QUICK_FLIP',
-							`Flipped to @${result.profile.username}`,
-							'success',
-							'ArrowsUpDownIcon',
+				quickFlipInFlight = true
+				void quickFlipProfile(jsonStorage, pluginId)
+					.then(result => {
+						if (result.switched && result.profile) {
+							notify(
+								'KUROSWITCH_QUICK_FLIP',
+								`Flipped to @${result.profile.username}`,
+								'success',
+								'ArrowsUpDownIcon',
+							)
+						} else {
+							openSwitcherSheet(jsonStorage, pluginId)
+						}
+					})
+					.catch(error => {
+						logger.error(
+							`[KuroSwitch] Quick Flip failed: ${formatSafeError(error)}`,
 						)
-					} else {
 						openSwitcherSheet(jsonStorage, pluginId)
-					}
-				})
+					})
+					.finally(() => {
+						quickFlipInFlight = false
+					})
 			})
 		}
+
+		const unsubPinDismiss = subscribePinSession(() => {
+			if (isPinEnabled(jsonStorage) && !isPinUnlocked(jsonStorage)) {
+				dismissKuroSwitchSheets()
+			}
+		})
 
 		const appStateSub = AppState.addEventListener('change', nextState => {
 			if (nextState === 'background') {
 				lockPinSession()
+				if (isPinEnabled(jsonStorage)) {
+					dismissKuroSwitchSheets()
+				}
 			}
 		})
 
 		cleanup(
 			() => {
+				unsubPinDismiss()
 				try {
 					appStateSub.remove()
 				} catch {}

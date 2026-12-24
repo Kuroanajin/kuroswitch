@@ -27,18 +27,27 @@ import {
 } from './mirror'
 import {
 	applyImportedRecords,
+	collectProfileTags,
 	detectBackupFormat,
+	filterProfiles,
 	formatProfileName,
 	formatRelativeTime,
 	mergeProfileRecord,
+	removeExpiredProfilesFromConfig,
 	removeProfileFromConfig,
 	reorderProfileIds,
-	sortProfileList,
+	selectProfileList,
 } from './profileState'
 import { DefaultConfig } from './schema'
 import { formatSafeError } from './security'
+import {
+	ensureConfigLoaded,
+	mutateConfig,
+	readConfig,
+	readConfigFlag,
+} from './storageQueue'
 import type { JsonStorage } from '@valenced/json-storage'
-import type { RawImportedRecord } from './profileState'
+import type { ProfileTagSummary, RawImportedRecord } from './profileState'
 import type {
 	BackupPayload,
 	BulkCheckProgress,
@@ -52,7 +61,17 @@ import type {
 	TagColorKey,
 } from './schema'
 
-export { detectBackupFormat, formatProfileName, formatRelativeTime }
+export {
+	collectProfileTags,
+	detectBackupFormat,
+	filterProfiles,
+	formatProfileName,
+	formatRelativeTime,
+	readConfig,
+	readConfigFlag,
+	selectProfileList,
+}
+export type { ProfileTagSummary }
 
 type ConfigToggleKey = Exclude<
 	keyof KuroSwitchConfig,
@@ -66,40 +85,22 @@ type ConfigToggleKey = Exclude<
 	| 'pinDigest'
 >
 
-export function readConfig(
-	storage: JsonStorage<KuroSwitchConfig>,
-): KuroSwitchConfig {
-	return {
-		...DefaultConfig,
-		...(storage.cache as Partial<KuroSwitchConfig> | undefined),
-	}
-}
-
-async function commitConfig(
-	storage: JsonStorage<KuroSwitchConfig>,
-	pluginId: string,
-	next: KuroSwitchConfig,
-	syncMirror = true,
-): Promise<void> {
-	await storage.set(next, true)
-	if (syncMirror) {
-		await writeDiskMirror(pluginId, storage)
-	}
-}
-
 export async function setConfigFlag<K extends ConfigToggleKey>(
 	storage: JsonStorage<KuroSwitchConfig>,
 	pluginId: string,
 	key: K,
 	value: KuroSwitchConfig[K],
 ): Promise<void> {
-	const current = readConfig(storage)
-	const next: KuroSwitchConfig = {
-		...current,
-		[key]: value,
-		...(key === 'rememberLastProfile' && !value ? { lastActiveId: null } : {}),
-	}
-	await storage.set(next, true)
+	await mutateConfig(storage, current => ({
+		next: {
+			...current,
+			[key]: value,
+			...(key === 'rememberLastProfile' && !value
+				? { lastActiveId: null }
+				: {}),
+		},
+		result: undefined,
+	}))
 
 	if (key === 'diskMirror') {
 		if (value) {
@@ -114,50 +115,11 @@ export function listProfiles(
 	storage: JsonStorage<KuroSwitchConfig>,
 	respectSortMode = true,
 ): Profile[] {
-	const config = readConfig(storage)
-	const saved = config.profiles ?? {}
-	const activeUser = getActiveUser()
-
-	const seen = new Set<string>()
-	const out: Profile[] = []
-
-	const append = (profile: Profile) => {
-		const legacyBot = (profile as Profile & { isBot?: boolean }).isBot === true
-		if (
-			!profile?.id ||
-			!profile.token ||
-			legacyBot ||
-			isBotTokenFormat(profile.token) ||
-			seen.has(profile.id)
-		) {
-			return
-		}
-		seen.add(profile.id)
-
-		if (activeUser && activeUser.id === profile.id) {
-			out.push({
-				...profile,
-				username: activeUser.username || profile.username,
-				displayName:
-					activeUser.globalName || profile.displayName || profile.username,
-				avatar: activeUser.avatar ?? profile.avatar,
-			})
-		} else {
-			out.push(profile)
-		}
-	}
-
-	for (const id of config.order ?? []) {
-		const profile = saved[id]
-		if (profile) append(profile)
-	}
-	for (const profile of Object.values(saved)) {
-		append(profile)
-	}
-
-	return respectSortMode
-		? sortProfileList(out, config.sortMode, config.preferUsername)
-		: out
+	return selectProfileList(
+		readConfig(storage),
+		getActiveUser(),
+		respectSortMode,
+	)
 }
 
 export async function captureActiveProfile(
@@ -174,23 +136,29 @@ export async function captureActiveProfile(
 	}
 
 	const now = Date.now()
-	const { next, profile, updated } = mergeProfileRecord(
-		readConfig(storage),
-		{
-			id: user.id,
-			username: user.username,
-			discriminator: user.discriminator || '0',
-			avatar: user.avatar ?? null,
-			displayName: user.globalName || user.username,
-			token,
-			health: 'valid',
-			checkedAt: now,
-			lastUsedAt: now,
-		},
-		now,
-	)
+	const { profile, updated } = await mutateConfig(storage, current => {
+		const merged = mergeProfileRecord(
+			current,
+			{
+				id: user.id,
+				username: user.username,
+				discriminator: user.discriminator || '0',
+				avatar: user.avatar ?? null,
+				displayName: user.globalName || user.username,
+				token,
+				health: 'valid',
+				checkedAt: now,
+				lastUsedAt: now,
+			},
+			now,
+		)
+		return {
+			next: merged.next,
+			result: { profile: merged.profile, updated: merged.updated },
+		}
+	})
 
-	await commitConfig(storage, pluginId, next)
+	await writeDiskMirror(pluginId, storage)
 
 	return {
 		success: true,
@@ -211,60 +179,69 @@ export async function syncActiveSavedProfile(
 	storage: JsonStorage<KuroSwitchConfig>,
 	pluginId: string,
 ): Promise<boolean> {
-	const config = await ensureConfigLoaded(storage)
-	if (!config.autoSyncActiveProfile) return false
-
 	const user = getActiveUser()
 	const token = getActiveToken()
 	if (!user?.id || !token || isLocalResetPlaceholder(token)) return false
 
-	const existing = config.profiles[user.id]
-	if (!existing?.token) return false
+	const outcome = await mutateConfig(storage, config => {
+		if (!config.autoSyncActiveProfile) {
+			return { next: null, result: { synced: false, metadataChanged: false } }
+		}
 
-	const nextDisplayName = user.globalName || user.username
-	const nextAvatar = user.avatar ?? null
-	const nextDiscriminator = user.discriminator || '0'
-	const now = Date.now()
+		const existing = config.profiles[user.id]
+		if (!existing?.token) {
+			return { next: null, result: { synced: false, metadataChanged: false } }
+		}
 
-	const metadataChanged =
-		existing.token !== token ||
-		existing.username !== user.username ||
-		existing.displayName !== nextDisplayName ||
-		existing.avatar !== nextAvatar ||
-		existing.discriminator !== nextDiscriminator ||
-		existing.health !== 'valid'
+		const nextDisplayName = user.globalName || user.username
+		const nextAvatar = user.avatar ?? null
+		const nextDiscriminator = user.discriminator || '0'
+		const now = Date.now()
 
-	const lastUsedStale =
-		!existing.lastUsedAt || now - existing.lastUsedAt > 5 * 60 * 1000
+		const metadataChanged =
+			existing.token !== token ||
+			existing.username !== user.username ||
+			existing.displayName !== nextDisplayName ||
+			existing.avatar !== nextAvatar ||
+			existing.discriminator !== nextDiscriminator ||
+			existing.health !== 'valid'
 
-	if (!metadataChanged && !lastUsedStale) return false
+		const lastUsedStale =
+			!existing.lastUsedAt || now - existing.lastUsedAt > 5 * 60 * 1000
 
-	const nextProfile: Profile = {
-		...existing,
-		username: user.username,
-		discriminator: nextDiscriminator,
-		avatar: nextAvatar,
-		displayName: nextDisplayName,
-		token,
-		health: 'valid',
-		checkedAt: metadataChanged ? now : existing.checkedAt,
-		updatedAt: metadataChanged ? now : existing.updatedAt,
-		lastUsedAt: now,
-	}
+		if (!metadataChanged && !lastUsedStale) {
+			return { next: null, result: { synced: false, metadataChanged: false } }
+		}
 
-	await commitConfig(
-		storage,
-		pluginId,
-		{
-			...config,
-			profiles: {
-				...config.profiles,
-				[user.id]: nextProfile,
+		const nextProfile: Profile = {
+			...existing,
+			username: user.username,
+			discriminator: nextDiscriminator,
+			avatar: nextAvatar,
+			displayName: nextDisplayName,
+			token,
+			health: 'valid',
+			checkedAt: metadataChanged ? now : existing.checkedAt,
+			updatedAt: metadataChanged ? now : existing.updatedAt,
+			lastUsedAt: now,
+		}
+
+		return {
+			next: {
+				...config,
+				profiles: {
+					...config.profiles,
+					[user.id]: nextProfile,
+				},
 			},
-		},
-		metadataChanged,
-	)
-	return true
+			result: { synced: true, metadataChanged },
+		}
+	})
+
+	if (outcome.synced && outcome.metadataChanged) {
+		await writeDiskMirror(pluginId, storage)
+	}
+	return outcome.synced
 }
 
 export async function saveProfileByToken(
@@ -272,6 +249,7 @@ export async function saveProfileByToken(
 	pluginId: string,
 	rawToken: string,
 	label?: string,
+	expectedUser?: { id: string; username: string },
 ): Promise<ProfileMutationResult> {
 	const cleaned = rawToken.trim()
 	if (!cleaned) {
@@ -283,15 +261,28 @@ export async function saveProfileByToken(
 		return { success: false, message: check.message }
 	}
 
+	if (expectedUser && check.user.id !== expectedUser.id) {
+		return {
+			success: false,
+			message: `This token belongs to @${check.user.username}, not @${expectedUser.username}. Use "Add Account" to add a different account.`,
+		}
+	}
+
 	const cleanLabel = label?.trim()
-	const { next, profile, updated } = mergeProfileRecord(readConfig(storage), {
-		...check.user,
-		label: cleanLabel || undefined,
-		health: 'valid',
-		checkedAt: Date.now(),
+	const { profile, updated } = await mutateConfig(storage, current => {
+		const merged = mergeProfileRecord(current, {
+			...check.user,
+			label: cleanLabel || undefined,
+			health: 'valid',
+			checkedAt: Date.now(),
+		})
+		return {
+			next: merged.next,
+			result: { profile: merged.profile, updated: merged.updated },
+		}
 	})
 
-	await commitConfig(storage, pluginId, next)
+	await writeDiskMirror(pluginId, storage)
 
 	return {
 		success: true,
@@ -308,76 +299,111 @@ export async function activateProfile(
 	profile: Profile,
 	pluginId?: string,
 ): Promise<boolean> {
-	const config = readConfig(storage)
 	const activeUser = getActiveUser()
 	const activeToken = getActiveToken()
 	const currentId = activeUser?.id
+
+	const switched = await switchToToken(profile.token)
+	if (!switched) return false
+
+	observedLoggedOutDuringCapture = false
 	const now = Date.now()
+	const { dirtyMirror, shouldCleanReload } = await mutateConfig(
+		storage,
+		latest => {
+			const nextProfiles: Record<string, Profile> = { ...latest.profiles }
+			let mirrorDirty = false
 
-	const nextProfiles: Record<string, Profile> = { ...config.profiles }
-	let dirtyMirror = false
+			// Silently sync outgoing active saved profile before switching away.
+			if (
+				latest.autoSyncActiveProfile &&
+				activeUser?.id &&
+				activeToken &&
+				!isLocalResetPlaceholder(activeToken) &&
+				nextProfiles[activeUser.id]
+			) {
+				const prev = nextProfiles[activeUser.id]
+				const nextDisplayName = activeUser.globalName || activeUser.username
+				const nextAvatar = activeUser.avatar ?? null
+				const changed =
+					prev.token !== activeToken ||
+					prev.username !== activeUser.username ||
+					prev.displayName !== nextDisplayName ||
+					prev.avatar !== nextAvatar
+				nextProfiles[activeUser.id] = {
+					...prev,
+					username: activeUser.username,
+					discriminator: activeUser.discriminator || '0',
+					avatar: nextAvatar,
+					displayName: nextDisplayName,
+					token: activeToken,
+					health: 'valid',
+					lastUsedAt: now,
+					updatedAt: changed ? now : prev.updatedAt,
+				}
+				if (changed) mirrorDirty = true
+			}
 
-	// Silently sync outgoing active saved profile before switching away.
-	if (
-		config.autoSyncActiveProfile &&
-		activeUser?.id &&
-		activeToken &&
-		!isLocalResetPlaceholder(activeToken) &&
-		nextProfiles[activeUser.id]
-	) {
-		const prev = nextProfiles[activeUser.id]
-		const nextDisplayName = activeUser.globalName || activeUser.username
-		const nextAvatar = activeUser.avatar ?? null
-		const changed =
-			prev.token !== activeToken ||
-			prev.username !== activeUser.username ||
-			prev.displayName !== nextDisplayName ||
-			prev.avatar !== nextAvatar
-		nextProfiles[activeUser.id] = {
-			...prev,
-			username: activeUser.username,
-			discriminator: activeUser.discriminator || '0',
-			avatar: nextAvatar,
-			displayName: nextDisplayName,
-			token: activeToken,
-			health: 'valid',
-			lastUsedAt: now,
-			updatedAt: changed ? now : prev.updatedAt,
-		}
-		if (changed) dirtyMirror = true
-	}
+			if (nextProfiles[profile.id]) {
+				nextProfiles[profile.id] = {
+					...nextProfiles[profile.id],
+					lastUsedAt: now,
+				}
+			}
 
-	if (nextProfiles[profile.id]) {
-		nextProfiles[profile.id] = {
-			...nextProfiles[profile.id],
-			lastUsedAt: now,
-		}
-	}
+			const nextLastActiveId =
+				latest.rememberLastProfile && currentId && currentId !== profile.id
+					? currentId
+					: latest.lastActiveId
 
-	const nextLastActiveId =
-		config.rememberLastProfile && currentId && currentId !== profile.id
-			? currentId
-			: config.lastActiveId
-
-	await storage.set(
-		{
-			...config,
-			profiles: nextProfiles,
-			lastActiveId: nextLastActiveId,
-			pendingReturnProfileId: null,
+			return {
+				next: {
+					...latest,
+					profiles: nextProfiles,
+					lastActiveId: nextLastActiveId,
+					pendingAutoCapture: false,
+					pendingCaptureExcludeId: null,
+					pendingAutoCaptureStartedAt: null,
+					pendingReturnProfileId: null,
+				},
+				result: {
+					dirtyMirror: mirrorDirty,
+					shouldCleanReload: latest.cleanReloadOnSwitch,
+				},
+			}
 		},
-		true,
 	)
 
 	if (dirtyMirror && pluginId) {
 		await writeDiskMirror(pluginId, storage)
 	}
 
-	const switched = await switchToToken(profile.token)
-	if (switched && config.cleanReloadOnSwitch) {
-		scheduleReloadAfterSwitch()
+	if (shouldCleanReload) {
+		scheduleReloadAfterSwitch(profile.id)
 	}
-	return switched
+	return true
+}
+
+/**
+ * Resolves the exact target profile that YouBar Quick Flip will switch to,
+ * shared by both pre-flight guards and `quickFlipProfile`.
+ */
+export function resolveQuickFlipTarget(
+	storage: JsonStorage<KuroSwitchConfig>,
+): Profile | undefined {
+	const config = readConfig(storage)
+	const activeId = getActiveUser()?.id
+	const profiles = listProfiles(storage)
+
+	if (config.rememberLastProfile && config.lastActiveId) {
+		const remembered = profiles.find(
+			p => p.id === config.lastActiveId && p.id !== activeId,
+		)
+		if (remembered) return remembered
+	}
+
+	const others = profiles.filter(p => p.id !== activeId)
+	return others.length === 1 ? others[0] : undefined
 }
 
 /**
@@ -388,22 +414,7 @@ export async function quickFlipProfile(
 	storage: JsonStorage<KuroSwitchConfig>,
 	pluginId?: string,
 ): Promise<{ switched: boolean; profile?: Profile }> {
-	const config = readConfig(storage)
-	const activeId = getActiveUser()?.id
-	const profiles = listProfiles(storage)
-
-	let target =
-		config.rememberLastProfile && config.lastActiveId
-			? profiles.find(p => p.id === config.lastActiveId && p.id !== activeId)
-			: undefined
-
-	if (!target) {
-		const others = profiles.filter(p => p.id !== activeId)
-		if (others.length === 1) {
-			target = others[0]
-		}
-	}
-
+	const target = resolveQuickFlipTarget(storage)
 	if (!target) {
 		return { switched: false }
 	}
@@ -417,8 +428,28 @@ export async function deleteProfile(
 	pluginId: string,
 	profileId: string,
 ): Promise<void> {
-	const next = removeProfileFromConfig(readConfig(storage), profileId)
-	await commitConfig(storage, pluginId, next)
+	await mutateConfig(storage, current => ({
+		next: removeProfileFromConfig(current, profileId),
+		result: undefined,
+	}))
+	await writeDiskMirror(pluginId, storage)
+}
+
+export async function removeExpiredProfiles(
+	storage: JsonStorage<KuroSwitchConfig>,
+	pluginId: string,
+): Promise<number> {
+	const removed = await mutateConfig(storage, current => {
+		const res = removeExpiredProfilesFromConfig(current)
+		return {
+			next: res.removed > 0 ? res.next : null,
+			result: res.removed,
+		}
+	})
+	if (removed > 0) {
+		await writeDiskMirror(pluginId, storage)
+	}
+	return removed
 }
 
 export async function reorderProfile(
@@ -427,18 +458,37 @@ export async function reorderProfile(
 	profileId: string,
 	direction: 'up' | 'down' | 'top',
 ): Promise<boolean> {
-	const current = readConfig(storage)
-	const ids = listProfiles(storage, false).map(p => p.id)
-
-	const nextOrder = reorderProfileIds(ids, profileId, direction)
-	if (!nextOrder) return false
-
-	await commitConfig(storage, pluginId, {
-		...current,
-		sortMode: 'manual',
-		order: nextOrder,
+	const moved = await mutateConfig(storage, current => {
+		const saved = current.profiles ?? {}
+		const ids: string[] = []
+		const seen = new Set<string>()
+		for (const id of current.order ?? []) {
+			if (saved[id]?.token && !seen.has(id)) {
+				ids.push(id)
+				seen.add(id)
+			}
+		}
+		for (const profile of Object.values(saved)) {
+			if (profile?.id && profile.token && !seen.has(profile.id)) {
+				ids.push(profile.id)
+				seen.add(profile.id)
+			}
+		}
+		const nextOrder = reorderProfileIds(ids, profileId, direction)
+		if (!nextOrder) return { next: null, result: false }
+		return {
+			next: {
+				...current,
+				sortMode: 'manual',
+				order: nextOrder,
+			},
+			result: true,
+		}
 	})
-	return true
+	if (moved) {
+		await writeDiskMirror(pluginId, storage)
+	}
+	return moved
 }
 
 export async function setProfileMeta(
@@ -451,28 +501,35 @@ export async function setProfileMeta(
 		memo?: string
 	},
 ): Promise<boolean> {
-	const current = readConfig(storage)
-	const existing = current.profiles[profileId]
-	if (!existing) return false
-
 	const label = meta.label?.trim() || undefined
 	const labelColor = label ? (meta.labelColor ?? 'slate') : undefined
 	const memo = meta.memo?.trim() || undefined
 
-	await commitConfig(storage, pluginId, {
-		...current,
-		profiles: {
-			...current.profiles,
-			[profileId]: {
-				...existing,
-				label,
-				labelColor,
-				memo,
-				updatedAt: Date.now(),
+	const saved = await mutateConfig(storage, current => {
+		const existing = current.profiles[profileId]
+		if (!existing) return { next: null, result: false }
+		return {
+			next: {
+				...current,
+				profiles: {
+					...current.profiles,
+					[profileId]: {
+						...existing,
+						label,
+						labelColor,
+						memo,
+						updatedAt: Date.now(),
+					},
+				},
 			},
-		},
+			result: true,
+		}
 	})
-	return true
+
+	if (saved) {
+		await writeDiskMirror(pluginId, storage)
+	}
+	return saved
 }
 
 export async function verifySingleProfile(
@@ -480,62 +537,127 @@ export async function verifySingleProfile(
 	pluginId: string,
 	profileId: string,
 ): Promise<{ status: 'valid' | 'invalid' | 'error'; message: string }> {
-	const existing = readConfig(storage).profiles[profileId]
+	const initial = await ensureConfigLoaded(storage)
+	const existing = initial.profiles[profileId]
 	if (!existing?.token) {
 		return { status: 'error', message: 'Profile not found.' }
 	}
 
 	const check = await verifyToken(existing.token)
 	const now = Date.now()
-	const fresh = readConfig(storage)
-	const latest = fresh.profiles[profileId]
-	if (!latest) {
-		return { status: 'error', message: 'Profile was removed.' }
-	}
 
-	if (check.status === 'valid') {
-		await commitConfig(storage, pluginId, {
-			...fresh,
-			profiles: {
-				...fresh.profiles,
-				[profileId]: {
-					...latest,
-					username: check.user.username,
-					discriminator: check.user.discriminator,
-					avatar: check.user.avatar,
-					displayName: check.user.displayName,
-					token: check.user.token,
-					health: 'valid',
-					checkedAt: now,
-					updatedAt: now,
+	const outcome = await mutateConfig<{
+		status: 'valid' | 'invalid' | 'error'
+		message: string
+		wrote: boolean
+	}>(storage, fresh => {
+		const latest = fresh.profiles[profileId]
+		if (!latest) {
+			return {
+				next: null,
+				result: {
+					status: 'error',
+					message: 'Profile was removed.',
+					wrote: false,
+				},
+			}
+		}
+
+		if (check.status === 'valid') {
+			return {
+				next: {
+					...fresh,
+					profiles: {
+						...fresh.profiles,
+						[profileId]: {
+							...latest,
+							username: check.user.username,
+							discriminator: check.user.discriminator,
+							avatar: check.user.avatar,
+							displayName: check.user.displayName,
+							token: check.user.token,
+							health: 'valid',
+							checkedAt: now,
+							updatedAt: now,
+						},
+					},
+				},
+				result: {
+					status: 'valid',
+					message: `@${check.user.username} is healthy.`,
+					wrote: true,
+				},
+			}
+		}
+
+		const health = check.status === 'invalid' ? 'invalid' : 'error'
+		return {
+			next: {
+				...fresh,
+				profiles: {
+					...fresh.profiles,
+					[profileId]: {
+						...latest,
+						health,
+						checkedAt: now,
+					},
 				},
 			},
-		})
-		return { status: 'valid', message: `@${check.user.username} is healthy.` }
-	}
-
-	const health = check.status === 'invalid' ? 'invalid' : 'error'
-	await commitConfig(storage, pluginId, {
-		...fresh,
-		profiles: {
-			...fresh.profiles,
-			[profileId]: {
-				...latest,
-				health,
-				checkedAt: now,
-			},
-		},
+			result: { status: health, message: check.message, wrote: true },
+		}
 	})
-	return { status: health, message: check.message }
+
+	if (outcome.wrote) {
+		await writeDiskMirror(pluginId, storage)
+	}
+	return { status: outcome.status, message: outcome.message }
 }
 
-function sleep(ms: number): Promise<void> {
-	return new Promise(resolve => setTimeout(resolve, ms))
+const PREFLIGHT_FRESH_MS = 10 * 60 * 1000
+
+/**
+ * Optional pre-flight verification before switching: skips the network check if
+ * the profile was already confirmed healthy within the last 10 minutes.
+ */
+export async function preflightVerifyProfile(
+	storage: JsonStorage<KuroSwitchConfig>,
+	pluginId: string,
+	profile: Profile,
+): Promise<{ status: 'valid' | 'invalid' | 'error'; message: string }> {
+	if (
+		profile.health === 'valid' &&
+		profile.checkedAt &&
+		Date.now() - profile.checkedAt < PREFLIGHT_FRESH_MS
+	) {
+		return { status: 'valid', message: `@${profile.username} is healthy.` }
+	}
+	return verifySingleProfile(storage, pluginId, profile.id)
+}
+
+function sleepCancellable(
+	ms: number,
+	isCancelled?: () => boolean,
+): Promise<void> {
+	if (ms <= 0 || isCancelled?.()) return Promise.resolve()
+	return new Promise(resolve => {
+		const stepMs = 80
+		let elapsed = 0
+		const tick = () => {
+			if (isCancelled?.() || elapsed >= ms) {
+				resolve()
+				return
+			}
+			const next = Math.min(stepMs, ms - elapsed)
+			elapsed += next
+			setTimeout(tick, next)
+		}
+		tick()
+	})
 }
 
 /**
- * Verifies all saved profiles with gentle pacing & HTTP 429 retry,
- * writing storage and disk mirror only once at the end.
+ * Verifies all saved profiles with gentle pacing, abortable waits & HTTP 429
+ * retry, writing storage and disk mirror only once at the end.
  */
 export async function verifyAllProfiles(
 	storage: JsonStorage<KuroSwitchConfig>,
@@ -569,12 +691,18 @@ export async function verifyAllProfiles(
 		})
 
 		let res = await verifyToken(target.token)
+		if (options?.isCancelled?.()) {
+			summary.cancelled = true
+			break
+		}
 		if (res.status === 'ratelimited') {
 			const waitMs = Math.min(Math.max(res.retryAfterMs, 500), 3000)
-			await sleep(waitMs)
-			if (!options?.isCancelled?.()) {
-				res = await verifyToken(target.token)
+			await sleepCancellable(waitMs, options?.isCancelled)
+			if (options?.isCancelled?.()) {
+				summary.cancelled = true
+				break
 			}
+			res = await verifyToken(target.token)
 		}
 
 		const now = Date.now()
@@ -605,23 +733,29 @@ export async function verifyAllProfiles(
 		}
 
 		if (i + 1 < targets.length && !options?.isCancelled?.()) {
-			await sleep(120)
+			await sleepCancellable(120, options?.isCancelled)
 		}
 	}
 
 	if (patches.size > 0) {
-		const fresh = readConfig(storage)
-		const nextProfiles: Record<string, Profile> = { ...fresh.profiles }
-		for (const [id, patch] of patches) {
-			const existing = nextProfiles[id]
-			if (existing) {
-				nextProfiles[id] = { ...existing, ...patch }
+		const wrote = await mutateConfig(storage, fresh => {
+			const nextProfiles: Record<string, Profile> = { ...fresh.profiles }
+			let updatedAny = false
+			for (const [id, patch] of patches) {
+				const existing = nextProfiles[id]
+				if (existing) {
+					nextProfiles[id] = { ...existing, ...patch }
+					updatedAny = true
+				}
 			}
-		}
-		await commitConfig(storage, pluginId, {
-			...fresh,
-			profiles: nextProfiles,
+			return {
+				next: updatedAny ? { ...fresh, profiles: nextProfiles } : null,
+				result: updatedAny,
+			}
 		})
+		if (wrote) {
+			await writeDiskMirror(pluginId, storage)
+		}
 	}
 
 	return summary
@@ -637,25 +771,39 @@ export async function resetActiveSession(
 ): Promise<boolean> {
 	let armedReturn = false
 	if (storage) {
-		const config = await ensureConfigLoaded(storage)
 		const activeUser = getActiveUser()
-		const savedActive = activeUser?.id
-			? config.profiles[activeUser.id]
-			: undefined
-		const fallbackId = savedActive?.token
-			? savedActive.id
-			: (listProfiles(storage, false)[0]?.id ?? null)
-
-		if (fallbackId) {
-			armedReturn = true
-			await storage.set(
-				{
+		armedReturn = await mutateConfig(storage, config => {
+			const savedActive = activeUser?.id
+				? config.profiles[activeUser.id]
+				: undefined
+			let fallbackId: string | null = savedActive?.token ? savedActive.id : null
+			if (!fallbackId) {
+				for (const id of config.order ?? []) {
+					if (config.profiles[id]?.token) {
+						fallbackId = id
+						break
+					}
+				}
+			}
+			if (!fallbackId) {
+				for (const profile of Object.values(config.profiles ?? {})) {
+					if (profile?.id && profile.token) {
+						fallbackId = profile.id
+						break
+					}
+				}
+			}
+			if (!fallbackId) {
+				return { next: null, result: false }
+			}
+			return {
+				next: {
 					...config,
 					pendingReturnProfileId: fallbackId,
 				},
-				true,
-			)
-		}
+				result: true,
+			}
+		})
 	}
 
 	const ok = await resetLocalSession()
@@ -668,29 +816,25 @@ export async function resetActiveSession(
 export async function clearReturnOffer(
 	storage: JsonStorage<KuroSwitchConfig>,
 ): Promise<void> {
-	const config = await ensureConfigLoaded(storage)
-	if (config.pendingReturnProfileId === null) return
-	await storage.set(
-		{
-			...config,
-			pendingReturnProfileId: null,
-		},
-		true,
-	)
+	await mutateConfig(storage, config => {
+		if (config.pendingReturnProfileId === null) {
+			return { next: null, result: undefined }
+		}
+		return {
+			next: {
+				...config,
+				pendingReturnProfileId: null,
+			},
+			result: undefined,
+		}
+	})
 }
 
 let autoCaptureInFlight = false
+let observedLoggedOutDuringCapture = false
 
-async function ensureConfigLoaded(
-	storage: JsonStorage<KuroSwitchConfig>,
-): Promise<KuroSwitchConfig> {
-	if (!storage.loaded) {
-		try {
-			const loaded = await storage.get()
-			return { ...DefaultConfig, ...loaded }
-		} catch {}
-	}
-	return readConfig(storage)
+export function markAutoCaptureLogoutObserved(): void {
+	observedLoggedOutDuringCapture = true
 }
 
 /**
@@ -707,7 +851,9 @@ export async function startNativeAuthAutoCapture(
 
 	if (currentUser) {
 		if (!currentToken || isLocalResetPlaceholder(currentToken)) {
-			const existing = readConfig(storage).profiles[currentUser.id]
+			const existing = (await ensureConfigLoaded(storage)).profiles[
+				currentUser.id
+			]
 			if (!existing?.token) {
 				return {
 					success: false,
@@ -727,16 +873,16 @@ export async function startNativeAuthAutoCapture(
 		}
 	}
 
-	const latest = readConfig(storage)
-	await storage.set(
-		{
+	observedLoggedOutDuringCapture = false
+	await mutateConfig(storage, latest => ({
+		next: {
 			...latest,
 			pendingAutoCapture: true,
 			pendingCaptureExcludeId: currentUser?.id ?? null,
 			pendingAutoCaptureStartedAt: Date.now(),
 		},
-		true,
-	)
+		result: undefined,
+	}))
 
 	const dropped = await resetLocalSession()
 	if (!dropped) {
@@ -757,32 +903,35 @@ export async function startNativeAuthAutoCapture(
 export async function cancelAutoCapture(
 	storage: JsonStorage<KuroSwitchConfig>,
 ): Promise<void> {
-	const current = await ensureConfigLoaded(storage)
-	if (
-		!current.pendingAutoCapture &&
-		current.pendingCaptureExcludeId === null &&
-		current.pendingAutoCaptureStartedAt === null &&
-		current.pendingReturnProfileId === null
-	) {
-		return
-	}
-	await storage.set(
-		{
-			...current,
-			pendingAutoCapture: false,
-			pendingCaptureExcludeId: null,
-			pendingAutoCaptureStartedAt: null,
-			pendingReturnProfileId: null,
-		},
-		true,
-	)
+	observedLoggedOutDuringCapture = false
+	await mutateConfig(storage, current => {
+		if (
+			!current.pendingAutoCapture &&
+			current.pendingCaptureExcludeId === null &&
+			current.pendingAutoCaptureStartedAt === null &&
+			current.pendingReturnProfileId === null
+		) {
+			return { next: null, result: undefined }
+		}
+		return {
+			next: {
+				...current,
+				pendingAutoCapture: false,
+				pendingCaptureExcludeId: null,
+				pendingAutoCaptureStartedAt: null,
+				pendingReturnProfileId: null,
+			},
+			result: undefined,
+		}
+	})
 }
 
 const AUTO_CAPTURE_TTL_MS = 15 * 60 * 1000
 
 /**
  * Attempts to complete a pending Sign Up / Native Login auto-capture once
- * Discord finishes authenticating into a new user session.
+ * Discord finishes authenticating into a new user session (or a refreshed
+ * login for the previously active account after logout was observed).
  */
 export async function tryCompleteAutoCapture(
 	storage: JsonStorage<KuroSwitchConfig>,
@@ -803,14 +952,21 @@ export async function tryCompleteAutoCapture(
 	const activeUser = getActiveUser()
 	const token = getActiveToken()
 
-	if (
-		!activeUser?.id ||
-		activeUser.id === config.pendingCaptureExcludeId ||
-		!token ||
-		isLocalResetPlaceholder(token) ||
-		!token.includes('.')
-	) {
+	if (!activeUser?.id || !token || isLocalResetPlaceholder(token)) {
+		observedLoggedOutDuringCapture = true
 		return null
+	}
+
+	if (!token.includes('.')) {
+		return null
+	}
+
+	if (activeUser.id === config.pendingCaptureExcludeId) {
+		const savedToken = config.profiles[activeUser.id]?.token
+		const tokenChanged = Boolean(savedToken && savedToken !== token)
+		if (!observedLoggedOutDuringCapture && !tokenChanged) {
+			return null
+		}
 	}
 
 	autoCaptureInFlight = true
@@ -867,13 +1023,13 @@ export async function restorePreviousProfile(
 		}
 
 		// Re-arm return pill so the user can retry if even reload fallback failed.
-		await storage.set(
-			{
-				...readConfig(storage),
+		await mutateConfig(storage, current => ({
+			next: {
+				...current,
 				pendingReturnProfileId: previousProfile.id,
 			},
-			true,
-		)
+			result: undefined,
+		}))
 		return { restored: false }
 	} finally {
 		autoCaptureInFlight = false
@@ -884,9 +1040,9 @@ export async function restorePreviousProfile(
  * Runs on app startup:
  * - If the user finished signing up / logging in and Discord restarted into the
  *   new account, auto-captures and saves it.
- * - If the user closed and reopened Discord without finishing (still logged out
- *   on the Login screen), automatically restores their previously active profile
- *   so they are never left stuck logged out.
+ * - If the user closed and reopened Discord without finishing (no real session
+ *   token present), automatically restores their previously active profile so
+ *   they are never left stuck logged out.
  */
 export async function handleStartupAutoCapture(
 	storage: JsonStorage<KuroSwitchConfig>,
@@ -902,13 +1058,16 @@ export async function handleStartupAutoCapture(
 		return { action: 'captured', profile: captured }
 	}
 
-	const activeUser = getActiveUser()
 	const token = getActiveToken()
-	const stillLoggedOut = !activeUser?.id || isLocalResetPlaceholder(token)
+	const hasRealToken = Boolean(
+		token && !isLocalResetPlaceholder(token) && token.includes('.'),
+	)
 
-	// Avoid interrupting an immediate in-flight transition (< 1.5s old).
+	// Only restore if there is genuinely no real token (logged out on Welcome/Login).
+	// If a real token already exists while UserStore is still hydrating over the
+	// network, wait for CONNECTION_OPEN so we never overwrite a newly created account.
 	const startedAt = config.pendingAutoCaptureStartedAt ?? 0
-	if (!stillLoggedOut || Date.now() - startedAt < 1500) {
+	if (hasRealToken || Date.now() - startedAt < 1500) {
 		return { action: 'none' }
 	}
 
@@ -947,7 +1106,7 @@ export async function buildBackupJson(
 		const payload: BackupPayload = { profiles: exportable, order }
 		const envelope = await encryptVaultAsync(JSON.stringify(payload), cleanPass)
 		return {
-			json: JSON.stringify(envelope, null, 2),
+			json: JSON.stringify(envelope),
 			count: exportable.length,
 			encrypted: true,
 		}
@@ -1041,14 +1200,27 @@ export async function restoreBackupJson(
 			rawList = candidate as RawImportedRecord[]
 		}
 
-		const { next, imported, updated, skipped } = applyImportedRecords(
-			readConfig(storage),
-			rawList,
-			importedOrder,
-			overwriteExisting,
+		const { imported, updated, skipped } = await mutateConfig(
+			storage,
+			current => {
+				const applied = applyImportedRecords(
+					current,
+					rawList,
+					importedOrder,
+					overwriteExisting,
+				)
+				return {
+					next: applied.next,
+					result: {
+						imported: applied.imported,
+						updated: applied.updated,
+						skipped: applied.skipped,
+					},
+				}
+			},
 		)
 
-		await commitConfig(storage, pluginId, next)
+		await writeDiskMirror(pluginId, storage)
 
 		return {
 			success: true,
@@ -1091,11 +1263,51 @@ export async function removeLocalBackupFile(pluginId: string): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
-// Optional Local PIN Lock (salted PBKDF2-SHA256 + 5-minute unlocked window)
+// Optional Local PIN Lock (salted PBKDF2-SHA256 + reactive 5-min TTL + lockout)
 // ---------------------------------------------------------------------------
 
 const PIN_UNLOCK_TTL_MS = 5 * 60 * 1000
+const PIN_MAX_FAILED_ATTEMPTS = 5
+const PIN_LOCKOUT_MS = 30 * 1000
+
 let pinUnlockedUntil = 0
+let pinFailedAttempts = 0
+let pinLockoutUntil = 0
+let pinExpiryTimer: ReturnType<typeof setTimeout> | null = null
+const pinSessionListeners = new Set<() => void>()
+
+function emitPinSessionChange(): void {
+	for (const listener of pinSessionListeners) {
+		try {
+			listener()
+		} catch {}
+	}
+}
+
+function schedulePinExpiry(): void {
+	if (pinExpiryTimer !== null) {
+		clearTimeout(pinExpiryTimer)
+		pinExpiryTimer = null
+	}
+	const remaining = pinUnlockedUntil - Date.now()
+	if (remaining <= 0) return
+	pinExpiryTimer = setTimeout(() => {
+		pinExpiryTimer = null
+		pinUnlockedUntil = 0
+		emitPinSessionChange()
+	}, remaining + 20)
+}
+
+export function subscribePinSession(listener: () => void): () => void {
+	pinSessionListeners.add(listener)
+	return () => {
+		pinSessionListeners.delete(listener)
+	}
+}
+
+export function getPinLockoutRemainingMs(): number {
+	return Math.max(pinLockoutUntil - Date.now(), 0)
+}
 
 export function isPinEnabled(storage: JsonStorage<KuroSwitchConfig>): boolean {
 	return Boolean(readConfig(storage).pinDigest)
@@ -1109,11 +1321,20 @@ export function isPinUnlocked(storage: JsonStorage<KuroSwitchConfig>): boolean {
 export function touchPinSession(): void {
 	if (Date.now() < pinUnlockedUntil) {
 		pinUnlockedUntil = Date.now() + PIN_UNLOCK_TTL_MS
+		schedulePinExpiry()
 	}
 }
 
 export function lockPinSession(): void {
+	const wasUnlocked = pinUnlockedUntil > 0 || pinExpiryTimer !== null
+	if (pinExpiryTimer !== null) {
+		clearTimeout(pinExpiryTimer)
+		pinExpiryTimer = null
+	}
 	pinUnlockedUntil = 0
+	if (wasUnlocked) {
+		emitPinSessionChange()
+	}
 }
 
 export async function setPinCode(
@@ -1128,36 +1349,71 @@ export async function setPinCode(
 		}
 	}
 	const digest = await hashPinAsync(clean)
-	const current = await ensureConfigLoaded(storage)
-	await storage.set({ ...current, pinDigest: digest }, true)
+	await mutateConfig(storage, current => ({
+		next: { ...current, pinDigest: digest },
+		result: undefined,
+	}))
+	pinFailedAttempts = 0
+	pinLockoutUntil = 0
 	pinUnlockedUntil = Date.now() + PIN_UNLOCK_TTL_MS
+	schedulePinExpiry()
+	emitPinSessionChange()
 	return { success: true, message: 'PIN lock enabled.' }
 }
 
 export async function verifyAndUnlockPin(
 	storage: JsonStorage<KuroSwitchConfig>,
 	pin: string,
-): Promise<boolean> {
+): Promise<{ ok: boolean; lockoutRemainingMs?: number }> {
+	const lockout = getPinLockoutRemainingMs()
+	if (lockout > 0) {
+		return { ok: false, lockoutRemainingMs: lockout }
+	}
+
 	const digest = (await ensureConfigLoaded(storage)).pinDigest
-	if (!digest) return true
+	if (!digest) return { ok: true }
 	const ok = await verifyPinAsync(pin, digest)
 	if (ok) {
+		pinFailedAttempts = 0
+		pinLockoutUntil = 0
 		pinUnlockedUntil = Date.now() + PIN_UNLOCK_TTL_MS
+		schedulePinExpiry()
+		emitPinSessionChange()
+		return { ok: true }
 	}
-	return ok
+
+	pinFailedAttempts++
+	if (pinFailedAttempts >= PIN_MAX_FAILED_ATTEMPTS) {
+		pinFailedAttempts = 0
+		pinLockoutUntil = Date.now() + PIN_LOCKOUT_MS
+		return { ok: false, lockoutRemainingMs: PIN_LOCKOUT_MS }
+	}
+	return { ok: false }
 }
 
 export async function clearPinCode(
 	storage: JsonStorage<KuroSwitchConfig>,
 	currentPin: string,
 ): Promise<{ success: boolean; message: string }> {
-	const ok = await verifyAndUnlockPin(storage, currentPin)
-	if (!ok) {
+	const res = await verifyAndUnlockPin(storage, currentPin)
+	if (!res.ok) {
+		if (res.lockoutRemainingMs) {
+			const sec = Math.ceil(res.lockoutRemainingMs / 1000)
+			return {
+				success: false,
+				message: `Too many failed attempts. Try again in ${sec}s.`,
+			}
+		}
 		return { success: false, message: 'Incorrect PIN.' }
 	}
-	const current = await ensureConfigLoaded(storage)
-	await storage.set({ ...current, pinDigest: null }, true)
-	pinUnlockedUntil = 0
+	await mutateConfig(storage, current => ({
+		next: { ...current, pinDigest: null },
+		result: undefined,
+	}))
+	pinFailedAttempts = 0
+	pinLockoutUntil = 0
+	lockPinSession()
+	emitPinSessionChange()
 	return { success: true, message: 'PIN lock disabled.' }
 }
 
@@ -1169,22 +1425,28 @@ export async function purgeLegacyBotProfiles(
 	storage: JsonStorage<KuroSwitchConfig>,
 	pluginId: string,
 ): Promise<number> {
-	const current = await ensureConfigLoaded(storage)
-	const botIds: string[] = []
-	for (const [id, profile] of Object.entries(current.profiles ?? {})) {
-		const legacyBot = (profile as Profile & { isBot?: boolean }).isBot === true
-		if (legacyBot || isBotTokenFormat(profile?.token)) {
-			botIds.push(id)
+	const purged = await mutateConfig(storage, current => {
+		const botIds: string[] = []
+		for (const [id, profile] of Object.entries(current.profiles ?? {})) {
+			const legacyBot =
+				(profile as Profile & { isBot?: boolean }).isBot === true
+			if (legacyBot || isBotTokenFormat(profile?.token)) {
+				botIds.push(id)
+			}
 		}
-	}
-	if (botIds.length === 0) return 0
+		if (botIds.length === 0) return { next: null, result: 0 }
 
-	let next = current
-	for (const id of botIds) {
-		next = removeProfileFromConfig(next, id)
+		let next = current
+		for (const id of botIds) {
+			next = removeProfileFromConfig(next, id)
+		}
+		return { next, result: botIds.length }
+	})
+
+	if (purged > 0) {
+		await writeDiskMirror(pluginId, storage)
 	}
-	await commitConfig(storage, pluginId, next)
-	return botIds.length
+	return purged
 }
 
 /**
@@ -1195,7 +1457,13 @@ export async function wipeAllData(
 	storage: JsonStorage<KuroSwitchConfig>,
 	pluginId: string,
 ): Promise<void> {
+	observedLoggedOutDuringCapture = false
+	pinFailedAttempts = 0
+	pinLockoutUntil = 0
 	lockPinSession()
-	await storage.set({ ...DefaultConfig }, true)
+	await mutateConfig(storage, () => ({
+		next: { ...DefaultConfig },
+		result: undefined,
+	}))
 	await Promise.all([clearDiskMirror(pluginId), deleteBackupFile(pluginId)])
 }

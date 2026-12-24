@@ -1,4 +1,3 @@
-import { getAssetIdByName } from '@valenced/assets'
 import { Design } from '@valenced/discord/design'
 import { getModules } from '@valenced/modules/finders'
 import {
@@ -8,7 +7,8 @@ import {
 import { instead } from '@valenced/patcher'
 import { useReRender } from '@valenced/utils/react'
 import { Fragment, isValidElement, useEffect } from 'react'
-import { readConfig } from '../core/profiles'
+import { readConfigFlag } from '../core/profiles'
+import { getCachedAssetId } from '../ui/ProfileBadge'
 import type { JsonStorage } from '@valenced/json-storage'
 import type { Filter, FilterGenerator } from '@valenced/modules/finders/filters'
 import type {
@@ -57,9 +57,9 @@ const withMemoizedComponentName = createFilterGenerator(
 
 function resolveShortcutIcon(): number | undefined {
 	return (
-		getAssetIdByName('GroupIcon') ??
-		getAssetIdByName('UserCircleIcon') ??
-		getAssetIdByName('UserIcon')
+		getCachedAssetId('GroupIcon') ??
+		getCachedAssetId('UserCircleIcon') ??
+		getCachedAssetId('UserIcon')
 	)
 }
 
@@ -107,10 +107,15 @@ export function attachYouBarShortcut(
 	},
 ): () => void {
 	const teardowns: Array<() => void> = []
+	const patched = new WeakSet<object>()
+	let stopped = false
+	let lastYouBarEnabled = readConfigFlag(storage, 'youBarShortcut')
 
 	teardowns.push(
-		storage.subscribe(update => {
-			if (update.youBarShortcut !== undefined) {
+		storage.subscribe(() => {
+			const nextEnabled = readConfigFlag(storage, 'youBarShortcut')
+			if (nextEnabled !== lastYouBarEnabled) {
+				lastYouBarEnabled = nextEnabled
 				refreshYouBar()
 			}
 		}),
@@ -127,7 +132,7 @@ export function attachYouBarShortcut(
 		}, [rerender])
 
 		const res = orig(...args)
-		if (!readConfig(storage).youBarShortcut) return res
+		if (!readConfigFlag(storage, 'youBarShortcut')) return res
 
 		const inspected = inspectYouBarElement(res)
 		if (!inspected) return res
@@ -158,7 +163,14 @@ export function attachYouBarShortcut(
 		getModules(
 			withMemoizedComponentName('YouBarNotificationsButton'),
 			YouBarNotificationsButton => {
-				if (!YouBarNotificationsButton?.type) return
+				if (
+					stopped ||
+					!YouBarNotificationsButton?.type ||
+					patched.has(YouBarNotificationsButton)
+				) {
+					return
+				}
+				patched.add(YouBarNotificationsButton)
 				teardowns.push(
 					instead(YouBarNotificationsButton, 'type', renderShortcut),
 				)
@@ -167,8 +179,9 @@ export function attachYouBarShortcut(
 	)
 
 	return () => {
+		stopped = true
 		youBarListeners.clear()
-		for (const teardown of teardowns) {
+		for (const teardown of teardowns.splice(0)) {
 			try {
 				teardown()
 			} catch {}

@@ -16,14 +16,14 @@ KuroSwitch manages your saved Discord profiles independently without touching Di
   - **Use Token** for Discord user account tokens (with one-tap clipboard paste; bot tokens are rejected).
 - **Anti-Logout Guards & Auto-Sync**:
   - **Unsaved Session Guard**: Prompts to **Save & Switch** if your active account isn't saved in KuroSwitch yet.
-  - **Expired Token Guard**: Warns before switching into an expired profile, offering 1-tap **Sign In to Refresh** or **Replace Token**.
+  - **Expired Token Guard & Optional Verify Before Switch**: Warns before switching into an expired profile (offering 1-tap **Sign In to Refresh** or **Replace Token**), and optionally runs a fast pre-flight `/users/@me` check before switching to prevent surprise logouts.
   - **Silent Auto-Sync**: Automatically refreshes saved active account tokens, usernames, and avatars in the background.
 - **Profile Organization & Health**:
-  - Colored custom tags (`slate`, `blurple`, `green`, `amber`, `crimson`, `violet`, `cyan`), private notes (included in encrypted backups), and quick sorting (**Manual**, **Recent**, **A–Z**) with relative last-used timestamps.
-  - Direct switching from both the Quick Switcher and Settings, plus instant search across usernames, tags, and private notes.
-  - Single and batched bulk **Token Health Checks** with HTTP `429` rate-limit handling, plus **Sign In to Refresh** and 1-tap **Copy User ID**.
+  - Colored custom tags (`slate`, `blurple`, `green`, `amber`, `crimson`, `violet`, `cyan`) with interactive **Tag Filter Chips**, private notes (included in encrypted backups), and quick sorting (**Manual**, **Recent**, **A–Z**) with relative last-used timestamps.
+  - Direct switching from both the Quick Switcher and Settings, instant search across usernames/tags/notes, and direct 1-tap **Edit** & **Remove** buttons on every row.
+  - Single and cancellable batched bulk **Token Health Checks** with HTTP `429` rate-limit handling, 1-tap **Remove Expired Profiles**, **Sign In to Refresh**, and **Copy User ID**.
 - **Session Hygiene, PIN Lock & Privacy Under the Hood**:
-  - **Optional Local PIN Lock**: Salted PBKDF2-SHA256 local PIN with a 5-minute unlocked window, automatic re-lock whenever Discord goes to the background, instant **Lock Now**, and a **Locked Vault** shield in Settings that hides your saved accounts and private notes until unlocked.
+  - **Optional Local PIN Lock**: Salted PBKDF2-SHA256 local PIN with a reactive 5-minute unlocked window, 5-attempt brute-force cooldown (30s), automatic re-lock whenever Discord goes to the background, instant **Lock Now**, and a **Locked Vault** shield in Settings that hides your saved accounts and private notes until unlocked.
   - **Auto-Clear Clipboard**: Automatically wipes copied raw tokens after 30s and copied backup payloads after 60s (only if the clipboard still holds the same copied value).
   - **Cryptographic Hygiene & Redacted Logs**: Zeroes intermediate key/HMAC/PIN byte buffers after derivation and redacts token-shaped substrings from error logs.
   - **Clean Reload on Switch**: Reloads the app after switching (`reloadApp()`) to flush in-memory caches, drafts, and UI state from the previous session.
@@ -81,21 +81,21 @@ Open **Settings → Valenced → Plugins → KuroSwitch** (or open KuroSwitch fr
 
 ### 3. Managing Profiles
 
-Tap any profile in **Settings** (or tap the `•••` icon beside a profile in the Quick Switcher) to:
+Tap any profile in **Settings** to switch directly (or tap the active account / **Edit** pencil icon on any row in Settings or the Quick Switcher) to:
 
 - Switch to that profile.
-- Add or edit a custom tag/label.
+- Add or edit a colored custom tag and private note.
 - Reorder (**Move Up**, **Move Down**, **Pin to Top**).
-- Run **Check Token Health** or **Replace Token**.
-- **Copy Raw Token** (only visible when **Allow Raw Token Access** is enabled).
-- **Remove Profile**.
+- Run **Check Token Health**, **Sign In to Refresh**, or **Replace Token** (validated to match that profile).
+- **Copy User ID** or **Copy Raw Token** (only visible when **Raw Token Access** is enabled).
+- **Remove Profile** (also available in one tap via the red trash icon on every row).
 
 ### 4. Encrypted Backup & Restore
 
-Open **Settings → KuroSwitch → Encrypted Backup & Restore**:
+Open **Settings → KuroSwitch → Encrypted Backup**:
 
-- **Export**: Choose a password (minimum 4 characters) and tap **Copy Encrypted Backup** to copy an authenticated encrypted JSON payload to your clipboard.
-- **Restore**: Load the JSON from your clipboard (or paste it), enter the password if encrypted, optionally enable **Overwrite Existing Profiles**, and tap **Restore Profiles**.
+- **Export**: Choose a password (minimum 4 characters) and tap **Save to File** (`kuroswitch.backup.json` in plugin storage) or **Copy JSON** to copy an authenticated encrypted backup payload to your clipboard.
+- **Restore**: Load your saved local backup file or paste from clipboard, enter the password if encrypted, optionally enable **Overwrite Existing Profiles**, and tap **Restore Profiles**.
 
 ---
 
@@ -103,15 +103,19 @@ Open **Settings → KuroSwitch → Encrypted Backup & Restore**:
 
 | Setting | Default | Description |
 | --- | --- | --- |
-| **YouBar Shortcut** | On | Shows the KuroSwitch icon button in the YouBar (tap to switch, long-press to Quick Flip). |
-| **Hold Profile Tab for KuroSwitch** | On | Opens KuroSwitch when long-pressing the bottom You/Profile tab. |
-| **Prefer @username** | Off | Displays `@username` instead of global display names in profile lists. |
-| **Clean Reload on Switch** | On | Reloads the app right after switching to clear in-memory caches and UI state. |
-| **Remember Last Profile** | On | Saves the previous profile ID locally for YouBar Quick Flip. Turning it off immediately clears the stored ID. |
-| **Isolate Active Notifications** | On | Suppresses in-app Flux `NOTIFICATION_CREATE` events meant for non-active accounts. |
-| **Local Disk Mirror** | On | Mirrors saved profiles to `kuroswitch.vault.json` inside plugin storage. Turning it off deletes the mirror file. |
-| **Confirm Profile Removal** | On | Prompts for confirmation before deleting a profile. |
-| **Allow Raw Token Access** | Off | Unlocks **Copy Raw Token** and **Copy Unencrypted JSON** export. |
+| **YouBar Button** | On | Shows the KuroSwitch icon button in the YouBar (tap to switch, long-press to Quick Flip). |
+| **Hold Profile Tab** | On | Opens KuroSwitch when long-pressing the bottom You/Profile tab. |
+| **Show @username** | Off | Displays `@username` instead of global display names in profile lists. |
+| **Auto-Sync Active** | On | Silently refreshes the saved active account's token, username, and avatar in the background. |
+| **PIN Lock** | Off | Optional salted PBKDF2-SHA256 local PIN with 5-minute TTL, 5-attempt 30s cooldown, auto-relock + sheet dismissal on background, and Locked Vault shield. |
+| **Verify Before Switch** | Off | Runs a fast `/users/@me` pre-flight check (10-min cache) before switching to catch revoked tokens before dropping your current session. |
+| **Auto-Clear Clipboard** | On | Automatically wipes copied raw tokens (30s) and copied backups (60s) if the clipboard still holds the same value (verified via SHA-256 hash without keeping plaintext in memory). |
+| **Clean Reload** | On | Reloads the app right after switching to clear in-memory caches and UI state. |
+| **Quick Flip History** | On | Saves the previous profile ID locally for YouBar Quick Flip. Turning it off immediately clears the stored ID. |
+| **Isolate Notifications** | On | Suppresses in-app Flux `NOTIFICATION_CREATE` events meant for non-active accounts. |
+| **Disk Backup Vault** | On | Mirrors saved profiles to `kuroswitch.vault.json` inside plugin storage. Turning it off deletes the mirror file. |
+| **Confirm Removal** | On | Prompts for confirmation before deleting a profile. |
+| **Raw Token Access** | Off | Unlocks **Copy Raw Token** and **Copy Unencrypted JSON** export (PIN-gated when PIN Lock is enabled). |
 
 > **Privacy note:** KuroSwitch manages local sessions inside a single Discord installation. It does not alter Discord's network/protocol headers or isolate OS-level device/network identifiers (such as IP address or OS push tokens).
 

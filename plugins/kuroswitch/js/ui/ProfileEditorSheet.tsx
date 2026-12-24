@@ -2,11 +2,10 @@ import TableRowAssetIcon from '@valenced/components/TableRowAssetIcon'
 import { ActionSheetActionCreators } from '@valenced/discord/actions'
 import { Design } from '@valenced/discord/design'
 import { Clipboard } from '@valenced/externals/react-native-clipboard'
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Pressable, ScrollView, View } from 'react-native'
 import { getActiveUser } from '../core/gateway'
 import {
-	deleteProfile,
 	formatProfileName,
 	listProfiles,
 	readConfig,
@@ -26,7 +25,7 @@ import {
 	SheetCloseButton,
 	StatusBanner,
 } from './ProfileBadge'
-import { runSwitchFlow } from './switchFlow'
+import { confirmRemoveProfile, runSwitchFlow } from './switchFlow'
 import type { JsonStorage } from '@valenced/json-storage'
 import type { KuroSwitchConfig, Profile, TagColorKey } from '../core/schema'
 
@@ -61,7 +60,11 @@ function ProfileEditorSheetContent({
 	const manualProfiles = listProfiles(storage, false)
 	const liveProfile = manualProfiles.find(p => p.id === profileId)
 	const lastSnapshot = useRef<Profile | undefined>(liveProfile)
-	if (liveProfile) lastSnapshot.current = liveProfile
+	if (liveProfile) {
+		lastSnapshot.current = liveProfile
+	} else if (lastSnapshot.current?.id !== profileId) {
+		lastSnapshot.current = undefined
+	}
 	const profile = liveProfile ?? lastSnapshot.current
 
 	const profileIndex = manualProfiles.findIndex(p => p.id === profileId)
@@ -80,6 +83,28 @@ function ProfileEditorSheetContent({
 		kind: 'success' | 'error'
 		message: string
 	} | null>(null)
+
+	const unmountedRef = useRef(false)
+	useEffect(() => {
+		unmountedRef.current = false
+		return () => {
+			unmountedRef.current = true
+		}
+	}, [])
+
+	// Reset local draft & status state if the sheet instance is reused for a different profileId.
+	const prevProfileIdRef = useRef(profileId)
+	useEffect(() => {
+		if (prevProfileIdRef.current !== profileId) {
+			prevProfileIdRef.current = profileId
+			setEditingMeta(false)
+			setVerifyFeedback(null)
+			setBusyTask(null)
+			setLabelDraft(liveProfile?.label ?? '')
+			setColorDraft(liveProfile?.labelColor ?? 'slate')
+			setMemoDraft(liveProfile?.memo ?? '')
+		}
+	}, [profileId, liveProfile])
 
 	const close = () => {
 		ActionSheetActionCreators.hideActionSheet(SHEET_KEY)
@@ -100,38 +125,55 @@ function ProfileEditorSheetContent({
 			storage,
 			pluginId,
 			target: profile,
-			onBusyChange: busy => setBusyTask(busy ? 'switch' : null),
+			onBusyChange: busy => {
+				if (!unmountedRef.current) {
+					setBusyTask(busy ? 'switch' : null)
+				}
+			},
 		})
 	}
 
 	const handleSaveMeta = async () => {
+		if (busyTask !== null) return
 		setBusyTask('meta')
-		await setProfileMeta(storage, pluginId, profile.id, {
-			label: labelDraft,
-			labelColor: colorDraft,
-			memo: memoDraft,
-		})
-		setBusyTask(null)
-		setEditingMeta(false)
-		notify(
-			'KUROSWITCH_META',
-			'Profile tag and note updated.',
-			'success',
-			'CircleCheckIcon',
-		)
+		try {
+			await setProfileMeta(storage, pluginId, profile.id, {
+				label: labelDraft,
+				labelColor: colorDraft,
+				memo: memoDraft,
+			})
+			if (!unmountedRef.current) setEditingMeta(false)
+			notify(
+				'KUROSWITCH_META',
+				'Profile tag and note updated.',
+				'success',
+				'CircleCheckIcon',
+			)
+		} finally {
+			if (!unmountedRef.current) setBusyTask(null)
+		}
 	}
 
 	const handleReorder = async (direction: 'up' | 'down' | 'top') => {
+		if (busyTask !== null) return
 		setBusyTask(`move-${direction}`)
-		const moved = await reorderProfile(storage, pluginId, profile.id, direction)
-		setBusyTask(null)
-		if (moved) {
-			notify(
-				'KUROSWITCH_REORDER',
-				'Profile order updated.',
-				'default',
-				'ArrowsUpDownIcon',
+		try {
+			const moved = await reorderProfile(
+				storage,
+				pluginId,
+				profile.id,
+				direction,
 			)
+			if (moved) {
+				notify(
+					'KUROSWITCH_REORDER',
+					'Profile order updated.',
+					'default',
+					'ArrowsUpDownIcon',
+				)
+			}
+		} finally {
+			if (!unmountedRef.current) setBusyTask(null)
 		}
 	}
 
@@ -142,10 +184,12 @@ function ProfileEditorSheetContent({
 		try {
 			const res = await verifySingleProfile(storage, pluginId, profile.id)
 			const ok = res.status === 'valid'
-			setVerifyFeedback({
-				kind: ok ? 'success' : 'error',
-				message: res.message,
-			})
+			if (!unmountedRef.current) {
+				setVerifyFeedback({
+					kind: ok ? 'success' : 'error',
+					message: res.message,
+				})
+			}
 			notify(
 				'KUROSWITCH_VERIFY',
 				res.message,
@@ -154,14 +198,17 @@ function ProfileEditorSheetContent({
 			)
 		} catch {
 			const message = 'Token check failed. Try again.'
-			setVerifyFeedback({ kind: 'error', message })
+			if (!unmountedRef.current) {
+				setVerifyFeedback({ kind: 'error', message })
+			}
 			notify('KUROSWITCH_VERIFY', message, 'critical', 'CircleXIcon')
 		} finally {
-			setBusyTask(null)
+			if (!unmountedRef.current) setBusyTask(null)
 		}
 	}
 
 	const handleSignInRefresh = () => {
+		if (busyTask !== null) return
 		const backLabel = activeUser
 			? `← Back to @${activeUser.username}`
 			: '← Back'
@@ -172,17 +219,20 @@ function ProfileEditorSheetContent({
 			message: `Your current session is saved first, then Discord's login screen opens. Sign back into @${profile.username} to refresh its token while keeping its tag, note, and order.\n\nTap "${backLabel}" in the top-right corner any time to cancel.`,
 			confirmLabel: 'Continue',
 			onConfirm: async () => {
-				setBusyTask('refresh-signin')
+				if (!unmountedRef.current) setBusyTask('refresh-signin')
 				ActionSheetActionCreators.hideAllActionSheets()
-				const res = await startNativeAuthAutoCapture(storage, pluginId)
-				setBusyTask(null)
-				if (!res.success) {
-					notify(
-						'KUROSWITCH_REFRESH_SIGNIN_ERR',
-						res.message,
-						'critical',
-						'CircleXIcon',
-					)
+				try {
+					const res = await startNativeAuthAutoCapture(storage, pluginId)
+					if (!res.success) {
+						notify(
+							'KUROSWITCH_REFRESH_SIGNIN_ERR',
+							res.message,
+							'critical',
+							'CircleXIcon',
+						)
+					}
+				} finally {
+					if (!unmountedRef.current) setBusyTask(null)
 				}
 			},
 		})
@@ -229,30 +279,8 @@ function ProfileEditorSheetContent({
 		)
 	}
 
-	const executeRemoval = async () => {
-		await deleteProfile(storage, pluginId, profile.id)
-		notify(
-			'KUROSWITCH_REMOVED',
-			`Removed @${profile.username}.`,
-			'default',
-			'TrashIcon',
-		)
-		close()
-	}
-
 	const handleRemove = () => {
-		if (!config.confirmRemoval) {
-			void executeRemoval()
-			return
-		}
-		confirmDialog({
-			key: `kuroswitch-remove-${profile.id}`,
-			title: 'Remove Profile',
-			message: `Remove @${profile.username} from KuroSwitch?`,
-			confirmLabel: 'Remove',
-			destructive: true,
-			onConfirm: executeRemoval,
-		})
+		confirmRemoveProfile(storage, pluginId, profile, close)
 	}
 
 	const signInRefreshRow = (
@@ -468,6 +496,8 @@ function ProfileEditorSheetContent({
 									initialStage: 'token',
 									initialLabel: profile.label ?? '',
 									titleOverride: `Refresh @${profile.username}`,
+									expectedProfileId: profile.id,
+									expectedUsername: profile.username,
 								})
 							}
 						/>

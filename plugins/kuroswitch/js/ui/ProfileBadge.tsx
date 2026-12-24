@@ -1,15 +1,33 @@
 import { getAssetIdByName } from '@valenced/assets'
 import { Design } from '@valenced/discord/design'
-import { Image, Pressable, View } from 'react-native'
+import { Image, Pressable, ScrollView, View } from 'react-native'
 import { resolveAvatarUrl } from '../core/gateway'
 import { formatRelativeTime } from '../core/profileState'
 import { TAG_COLORS } from '../core/schema'
+import type { ProfileTagSummary } from '../core/profileState'
 import type { Profile, ProfileHealth, ProfileSortMode } from '../core/schema'
 
 const { IconButton, Text } = Design
 
+const assetIdCache = new Map<string, number | undefined>()
+
+/**
+ * Lazily resolves and caches Discord asset IDs so repeated renders never
+ * re-scan asset registries.
+ */
+export function getCachedAssetId(name: string): number | undefined {
+	if (assetIdCache.has(name)) {
+		return assetIdCache.get(name)
+	}
+	const resolved = getAssetIdByName(name)
+	if (resolved != null) {
+		assetIdCache.set(name, resolved)
+	}
+	return resolved
+}
+
 export function SheetCloseButton({ onPress }: { onPress: () => void }) {
-	const icon = getAssetIdByName('CircleXIcon')
+	const icon = getCachedAssetId('CircleXIcon')
 	if (icon == null) return null
 	return (
 		<IconButton
@@ -196,6 +214,99 @@ const SORT_OPTIONS: Array<{ value: ProfileSortMode; label: string }> = [
 	{ value: 'recent', label: 'Recent' },
 	{ value: 'alpha', label: 'A–Z' },
 ]
+
+export function TagFilterBar({
+	tags,
+	activeTag,
+	totalCount,
+	onChange,
+}: {
+	tags: ProfileTagSummary[]
+	activeTag: string | null
+	totalCount: number
+	onChange: (nextTag: string | null) => void
+}) {
+	if (tags.length === 0) return null
+
+	return (
+		<ScrollView
+			horizontal
+			showsHorizontalScrollIndicator={false}
+			contentContainerStyle={{
+				flexDirection: 'row',
+				alignItems: 'center',
+				gap: 6,
+				paddingVertical: 2,
+			}}
+		>
+			<Pressable
+				accessibilityRole="button"
+				accessibilityState={{ selected: activeTag === null }}
+				onPress={() => onChange(null)}
+				style={({ pressed }) => ({
+					paddingHorizontal: 10,
+					paddingVertical: 5,
+					borderRadius: 999,
+					backgroundColor:
+						activeTag === null ? '#5865F2' : 'rgba(255, 255, 255, 0.08)',
+					opacity: pressed ? 0.78 : 1,
+				})}
+			>
+				<Text
+					variant="body-xs/semibold"
+					style={{ color: activeTag === null ? '#FFFFFF' : '#B5BAC1' }}
+				>
+					{`All (${totalCount})`}
+				</Text>
+			</Pressable>
+			{tags.map(tag => {
+				const selected =
+					activeTag !== null &&
+					activeTag.toLowerCase() === tag.label.toLowerCase()
+				const accent = TAG_COLORS[tag.color] ?? TAG_COLORS.slate
+				return (
+					<Pressable
+						key={tag.label.toLowerCase()}
+						accessibilityRole="button"
+						accessibilityState={{ selected }}
+						onPress={() => onChange(selected ? null : tag.label)}
+						style={({ pressed }) => ({
+							flexDirection: 'row',
+							alignItems: 'center',
+							gap: 5,
+							paddingHorizontal: 10,
+							paddingVertical: 5,
+							borderRadius: 999,
+							backgroundColor: selected ? accent : 'rgba(255, 255, 255, 0.08)',
+							borderWidth: 1,
+							borderColor: selected
+								? 'rgba(255, 255, 255, 0.28)'
+								: 'transparent',
+							opacity: pressed ? 0.78 : 1,
+						})}
+					>
+						{!selected && (
+							<View
+								style={{
+									width: 7,
+									height: 7,
+									borderRadius: 3.5,
+									backgroundColor: accent,
+								}}
+							/>
+						)}
+						<Text
+							variant="body-xs/semibold"
+							style={{ color: selected ? '#FFFFFF' : '#DBDEE1' }}
+						>
+							{`${tag.label} (${tag.count})`}
+						</Text>
+					</Pressable>
+				)
+			})}
+		</ScrollView>
+	)
+}
 
 export function SortModeBar({
 	value,
