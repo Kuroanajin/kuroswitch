@@ -128,7 +128,7 @@ function SwitcherSheetContent({ storage, pluginId }: SwitcherSheetProps) {
 		>
 			<ScrollView
 				style={{ maxHeight: 540 }}
-				contentContainerStyle={{ padding: 16, paddingBottom: 32 }}
+				contentContainerStyle={{ padding: 16, paddingBottom: 40 }}
 				keyboardShouldPersistTaps="handled"
 			>
 				<Stack spacing={14}>

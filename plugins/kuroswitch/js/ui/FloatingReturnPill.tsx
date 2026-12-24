@@ -1,6 +1,6 @@
 import { Design } from '@valenced/discord/design'
 import { useState } from 'react'
-import { Image, Pressable, StyleSheet, View } from 'react-native'
+import { Image, Pressable, StatusBar, StyleSheet, View } from 'react-native'
 import {
 	getActiveToken,
 	getActiveUser,
@@ -9,7 +9,7 @@ import {
 } from '../core/gateway'
 import { readConfig, restorePreviousProfile } from '../core/profiles'
 import { useDiscordStores } from '../hooks/useDiscordStores'
-import { notify } from './feedback'
+import { notify, useToastVisible } from './feedback'
 import type { JsonStorage } from '@valenced/json-storage'
 import type { KuroSwitchConfig } from '../core/schema'
 
@@ -21,9 +21,10 @@ interface FloatingReturnPillProps {
 }
 
 /**
- * Compact floating pill rendered over Discord's Register / Login screen when
+ * Compact top-right pill rendered over Discord's Register / Login screens when
  * `pendingAutoCapture` is armed, allowing 1-tap return to the previous account
- * without needing to close Discord.
+ * without needing to close Discord. Automatically steps aside while any toast
+ * message is visible so messages are never covered or overlapped.
  */
 export function FloatingReturnPill({
 	storage,
@@ -31,8 +32,11 @@ export function FloatingReturnPill({
 }: FloatingReturnPillProps) {
 	storage.use()
 	useDiscordStores()
+	const toastVisible = useToastVisible()
 
 	const [returning, setReturning] = useState(false)
+
+	if (toastVisible) return null
 
 	const config = readConfig(storage)
 	if (!config.pendingAutoCapture) return null
@@ -51,6 +55,8 @@ export function FloatingReturnPill({
 		previous.avatar,
 		previous.discriminator,
 	)
+
+	const safeTop = topOffset > 0 ? topOffset : (StatusBar.currentHeight ?? 24)
 
 	const handleReturn = async () => {
 		if (returning) return
@@ -79,10 +85,10 @@ export function FloatingReturnPill({
 				pointerEvents="box-none"
 				style={{
 					position: 'absolute',
-					top: Math.max(topOffset, 12) + 8,
-					left: 0,
-					right: 0,
-					alignItems: 'center',
+					top: safeTop + 8,
+					left: 64,
+					right: 12,
+					alignItems: 'flex-end',
 				}}
 			>
 				<Pressable
@@ -93,31 +99,38 @@ export function FloatingReturnPill({
 					style={({ pressed }) => ({
 						flexDirection: 'row',
 						alignItems: 'center',
-						gap: 8,
+						maxWidth: '100%',
+						gap: 7,
 						backgroundColor: '#1E1F22',
-						borderColor: 'rgba(255, 255, 255, 0.14)',
+						borderColor: 'rgba(255, 255, 255, 0.2)',
 						borderWidth: 1,
 						borderRadius: 999,
-						paddingVertical: 7,
-						paddingLeft: 8,
-						paddingRight: 14,
+						paddingVertical: 6,
+						paddingLeft: 7,
+						paddingRight: 12,
 						opacity: pressed || returning ? 0.78 : 1,
-						elevation: 8,
+						elevation: 0,
 						shadowColor: '#000000',
-						shadowOpacity: 0.35,
-						shadowRadius: 8,
-						shadowOffset: { width: 0, height: 3 },
+						shadowOpacity: 0.25,
+						shadowRadius: 6,
+						shadowOffset: { width: 0, height: 2 },
 					})}
 				>
 					<Image
 						source={{ uri: avatarUri }}
 						style={{
-							width: 24,
-							height: 24,
-							borderRadius: 12,
+							width: 22,
+							height: 22,
+							borderRadius: 11,
+							flexShrink: 0,
 						}}
 					/>
-					<Text variant="body-sm/semibold" style={{ color: '#FFFFFF' }}>
+					<Text
+						variant="body-sm/semibold"
+						numberOfLines={1}
+						ellipsizeMode="tail"
+						style={{ color: '#FFFFFF', flexShrink: 1 }}
+					>
 						{returning ? 'Returning...' : `← Back to @${previous.username}`}
 					</Text>
 				</Pressable>

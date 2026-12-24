@@ -115,7 +115,7 @@ function AddProfileSheetContent({
 		confirmDialog({
 			key: 'kuroswitch-native-auth',
 			title: 'Sign In / Sign Up',
-			message: `Your current account is saved first, then Discord’s official Sign In / Register screen opens and saves the new account automatically.\n\nTap "${backLabel}" at the top of the screen any time if you change your mind.`,
+			message: `Your current account is saved first, then Discord’s official Sign In / Register screen opens and saves the new account automatically.\n\nTap "${backLabel}" in the top-right corner any time if you change your mind.`,
 			confirmLabel: 'Continue',
 			onConfirm: async () => {
 				setBusy(true)
@@ -124,14 +124,7 @@ function AddProfileSheetContent({
 				ActionSheetActionCreators.hideAllActionSheets()
 				const res = await startNativeAuthAutoCapture(storage, pluginId)
 				setBusy(false)
-				if (res.success) {
-					notify(
-						'KUROSWITCH_ARMED_CAPTURE',
-						'Current session saved — tap the top pill any time to return.',
-						'default',
-						'UserPlusIcon',
-					)
-				} else {
+				if (!res.success) {
 					notify(
 						'KUROSWITCH_CAPTURE_ABORT',
 						res.message,
@@ -188,26 +181,36 @@ function AddProfileSheetContent({
 											size={38}
 											isActive
 										/>
-										<View style={{ flex: 1 }}>
-											<Text variant="heading-sm/semibold" color="text-strong">
+										<View style={{ flex: 1, minWidth: 0 }}>
+											<Text
+												variant="heading-sm/semibold"
+												color="text-strong"
+												numberOfLines={1}
+											>
 												{activeUser.globalName || activeUser.username}
 											</Text>
-											<Text variant="body-xs/medium" color="text-muted">
+											<Text
+												variant="body-xs/medium"
+												color="text-muted"
+												numberOfLines={1}
+											>
 												{isActiveSaved
 													? `@${activeUser.username} • Saved`
 													: `@${activeUser.username} • Current session`}
 											</Text>
 										</View>
-										<Button
-											size="sm"
-											variant={isActiveSaved ? 'secondary' : 'primary'}
-											text={
-												busy ? 'Saving...' : isActiveSaved ? 'Update' : 'Save'
-											}
-											loading={busy}
-											disabled={busy}
-											onPress={handleCaptureActive}
-										/>
+										<View style={{ flexShrink: 0 }}>
+											<Button
+												size="sm"
+												variant={isActiveSaved ? 'secondary' : 'primary'}
+												text={
+													busy ? 'Saving...' : isActiveSaved ? 'Update' : 'Save'
+												}
+												loading={busy}
+												disabled={busy}
+												onPress={handleCaptureActive}
+											/>
+										</View>
 									</View>
 								</Card>
 							)}
@@ -216,7 +219,7 @@ function AddProfileSheetContent({
 								<TableRow
 									icon={<TableRowAssetIcon name="UserPlusIcon" />}
 									label="Sign In / Sign Up"
-									subLabel="Sign in (with 2FA/CAPTCHA) or create an account via Discord & auto-save"
+									subLabel="Sign in or register via Discord and save automatically"
 									disabled={busy}
 									arrow
 									onPress={handleSignInOrSignUp}

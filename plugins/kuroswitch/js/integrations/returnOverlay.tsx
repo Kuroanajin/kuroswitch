@@ -1,19 +1,37 @@
+import { ToastActionCreators } from '@valenced/discord/actions'
 import {
 	getModuleWithImportedPath,
 	lookupModuleWithImportedPath,
 } from '@valenced/discord/utils/modules/finders'
-import { instead } from '@valenced/patcher'
+import { before, instead } from '@valenced/patcher'
 import { React, ReactJSXRuntime } from '@valenced/react'
 import { FloatingReturnPill } from '../ui/FloatingReturnPill'
+import {
+	markToastHidden,
+	markToastVisible,
+	resetToastVisibility,
+} from '../ui/feedback'
 import type { JsonStorage } from '@valenced/json-storage'
 import type { KuroSwitchConfig } from '../core/schema'
 
 const PATHS = {
 	toastContainer: 'design/mana/components/Toast/ToastContainer.native.tsx',
+	toastActions: 'modules/toast/native/ToastActionCreators.tsx',
 	safeAreaStore: 'modules/safe_area/SafeAreaStore.native.tsx',
 } as const
 
 const INSET_NUDGE = 0.0001
+
+function extractToastDuration(args: readonly unknown[]): number | undefined {
+	const second = args[1] as { duration?: unknown } | undefined
+	if (typeof second?.duration === 'number') return second.duration
+	const first = args[0] as
+		| { duration?: unknown; toastDurationMs?: unknown }
+		| undefined
+	if (typeof first?.duration === 'number') return first.duration
+	if (typeof first?.toastDurationMs === 'number') return first.toastDurationMs
+	return undefined
+}
 
 function nudgeSafeAreaOnce(): void {
 	try {
@@ -48,13 +66,15 @@ function nudgeSafeAreaOnce(): void {
 }
 
 /**
- * Mounts the floating return pill alongside Discord's root ToastContainer
- * overlay so it remains accessible even on the Login / Register screens.
+ * Mounts the floating return pill behind Discord's root ToastContainer overlay
+ * so it remains accessible on the Login / Register screens while never covering
+ * or overlapping toast notifications.
  */
 export function attachReturnOverlay(
 	storage: JsonStorage<KuroSwitchConfig>,
 ): () => void {
 	const disposers: Array<() => void> = []
+	const watchedToastTargets = new WeakSet<object>()
 	let stopped = false
 	let patched = false
 
@@ -64,6 +84,42 @@ export function attachReturnOverlay(
 			;(dispose as () => void)()
 		} else {
 			disposers.push(dispose as () => void)
+		}
+	}
+
+	const watchToastActions = (target: Record<string, any> | undefined) => {
+		if (stopped || !target || typeof target !== 'object') return
+		if (watchedToastTargets.has(target)) return
+		watchedToastTargets.add(target)
+
+		if (typeof target.open === 'function') {
+			try {
+				track(
+					before(target, 'open', args => {
+						markToastVisible(extractToastDuration(args))
+					}),
+				)
+			} catch {}
+		}
+
+		if (typeof target.openMana === 'function') {
+			try {
+				track(
+					before(target, 'openMana', args => {
+						markToastVisible(extractToastDuration(args))
+					}),
+				)
+			} catch {}
+		}
+
+		if (typeof target.close === 'function') {
+			try {
+				track(
+					before(target, 'close', () => {
+						markToastHidden()
+					}),
+				)
+			} catch {}
 		}
 	}
 
@@ -90,14 +146,16 @@ export function attachReturnOverlay(
 							| undefined
 						if (args[0] !== host || props?.overlay !== true) return element
 
+						// Render the return pill BEFORE ToastContainer so toasts always
+						// draw cleanly above it and are never hidden under the button.
 						return React.createElement(
 							React.Fragment,
 							null,
-							element,
 							React.createElement(FloatingReturnPill, {
 								storage,
 								topOffset: props.offset?.top ?? 0,
 							}),
+							element,
 						)
 					}),
 				)
@@ -114,12 +172,23 @@ export function attachReturnOverlay(
 		disposers.push(() => clearTimeout(timer))
 	}
 
+	watchToastActions(ToastActionCreators as unknown as Record<string, any>)
+
+	try {
+		track(
+			getModuleWithImportedPath<any>(PATHS.toastActions, ns => {
+				watchToastActions(ns?.default)
+			}),
+		)
+	} catch {}
+
 	try {
 		track(getModuleWithImportedPath(PATHS.toastContainer, ns => patchHost(ns)))
 	} catch {}
 
 	return () => {
 		stopped = true
+		resetToastVisibility()
 		for (const dispose of disposers.splice(0)) {
 			try {
 				dispose()

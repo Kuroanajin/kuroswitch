@@ -156,13 +156,21 @@ export default function SettingsScreen({
 									size={44}
 									isActive
 								/>
-								<View style={{ flex: 1 }}>
-									<Text variant="heading-md/semibold" color="text-strong">
+								<View style={{ flex: 1, minWidth: 0 }}>
+									<Text
+										variant="heading-md/semibold"
+										color="text-strong"
+										numberOfLines={1}
+									>
 										{activeUser?.globalName ||
 											activeUser?.username ||
 											'Signed-in Session'}
 									</Text>
-									<Text variant="body-sm/normal" color="text-muted">
+									<Text
+										variant="body-sm/normal"
+										color="text-muted"
+										numberOfLines={1}
+									>
 										{activeUser?.username
 											? `@${activeUser.username} • ${isActiveSaved ? 'Saved in KuroSwitch' : 'Not saved yet'}`
 											: 'Active Discord session'}
@@ -242,7 +250,7 @@ export default function SettingsScreen({
 								}
 								subLabel={
 									profiles.length === 0
-										? 'Tap "Capture" or "+ Add" above to build your switcher list.'
+										? 'Tap "Save" or "Add" above to build your switcher list.'
 										: 'Try a different filter.'
 								}
 							/>
