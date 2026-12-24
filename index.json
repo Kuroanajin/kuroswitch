@@ -8,7 +8,7 @@
       "description": "Standalone multi-account manager for Valenced with YouBar quick-flip, auto-save sign-in/sign-up, token health checks, and encrypted backups.",
       "author": "Kuroanajin (https://github.com/Kuroanajin/kuroswitch \"GitHub\")",
       "channels": {
-        "latest": "1.2.0"
+        "latest": "1.2.1"
       },
       "versions": {
         "1.0.0": {
@@ -54,6 +54,19 @@
           "url": "https://kuroanajin.github.io/kuroswitch/pool/kuroana.kuroswitch@1.2.0.zip",
           "sha256": "42d07ec33cdc58ac38b48f03d3c6598427b3e2e1f367da6d1a261dd115c6b9cb",
           "size": 18434,
+          "dependencies": {
+            "valenced.api": {
+              "version": ">=1 <2"
+            },
+            "discord": {
+              "version": "*"
+            }
+          }
+        },
+        "1.2.1": {
+          "url": "https://kuroanajin.github.io/kuroswitch/pool/kuroana.kuroswitch@1.2.1.zip",
+          "sha256": "66d85784f5de4ca1f600af5bb5a17130104c98891acd86ad1841eafdf7a27d27",
+          "size": 18929,
           "dependencies": {
             "valenced.api": {
               "version": ">=1 <2"
